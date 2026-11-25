@@ -1,0 +1,15 @@
+{
+  "name": "last-drinks",
+  "owner": {
+    "name": "FantasticSalad"
+  },
+  "description": "Last Drinks: every Claude Code session ends landed or parked, with a short list of what needs you.",
+  "plugins": [
+    {
+      "name": "last-drinks",
+      "source": "./",
+      "description": "Lands each session's branches after the repo's checks, or parks them with a note to resume from. One session or several at once.",
+      "category": "productivity"
+    }
+  ]
+}

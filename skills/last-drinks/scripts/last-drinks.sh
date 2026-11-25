@@ -1,0 +1,1052 @@
+#!/usr/bin/env bash
+# last-drinks.sh: one branch per coding session, landed or parked when the session ends.
+#
+#   start  <repo> <slug> [--from REF] [--here]   a new branch, in its own worktree (in place with --here)
+#   resume <repo> <branch> [--here]              open a branch that already exists, here or on origin
+#   sync   <worktree>                            merge origin's default branch into the branch
+#   land   <worktree> [-m SUMMARY] [--any-branch] [--no-scan]   merge the branch into the default branch, push
+#   finish <worktree> [-m SUMMARY] [--any-branch] [--no-scan] [--discard-ignored]
+#                                                land, then remove the worktree and the branch
+#   park   <worktree> [--any-branch] [--discard-ignored]        push the branch, put the worktree away
+#   status [--no-fetch] [repo...]                open worktrees and unmerged session branches
+#   prune  <repo> <branch> [--same-as COMMIT]    delete a leftover branch whose work is on the default
+#   check  <worktree>                            look for secret-shaped values in the staged changes
+#   config                                       the settings in use, and where each came from
+#
+# <repo> is a path to a clone, or a folder name under the repos setting. <worktree> is the
+# folder start printed. A worktree Claude Code made, or the clone's own folder on a branch of
+# its own, works too. Settings: ~/.last-drinks/config.md (LAST_DRINKS_HOME moves the folder).
+#
+# It never force-pushes, rebases, resets, stashes or cleans, and never touches uncommitted work
+# that isn't in the folder it was given. Landing is a merge commit pushed to the default branch.
+# Exit 0 when done, 1 when the session has to act (the message says what), 2 for a bad command.
+set -u
+
+SCRIPTS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=config.sh
+. "$SCRIPTS/config.sh"
+SCRIPT_PATH="$(canon "$SCRIPTS")/last-drinks.sh"
+SELF="bash \"$SCRIPT_PATH\""
+
+die() { printf 'last-drinks: %s\n' "$*" >&2; exit 1; }
+bad() { printf 'last-drinks: %s\n' "$*" >&2; exit 2; }
+say() { printf '%s\n' "$*"; }
+show() { canon "$1"; }
+
+# A fetch that only fetches: no automatic maintenance (repacking, pruning), no submodules.
+fetch() {
+  [ -n "$1" ] || die "internal: no repo path"
+  git -C "$1" fetch -q --prune --no-auto-maintenance --recurse-submodules=no origin \
+    || die "git fetch failed in $(show "$1")"
+}
+has_origin() { git -C "$1" remote | grep -qx origin; }
+
+default_branch() {  # <repo dir>; empty when it can't tell
+  local d c
+  d=$(git -C "$1" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)
+  if [ -n "$d" ]; then
+    # Only when origin still has that branch: stale_head_or_die covers the other case.
+    git -C "$1" rev-parse -q --verify "refs/remotes/$d" >/dev/null && printf '%s' "${d#origin/}"
+    return 0
+  fi
+  for c in main master; do
+    if git -C "$1" rev-parse -q --verify "refs/remotes/origin/$c" >/dev/null; then printf '%s' "$c"; return 0; fi
+  done
+}
+# origin/HEAD naming a branch origin no longer has (the remote renamed its default branch):
+# guessing would land on the wrong branch, so stop and say how to fix it.
+stale_head() {  # <repo dir>; prints the missing branch when origin/HEAD is stale
+  local d
+  d=$(git -C "$1" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null) || return 0
+  git -C "$1" rev-parse -q --verify "refs/remotes/$d" >/dev/null || printf '%s' "$d"
+}
+stale_head_or_die() {  # <repo dir>
+  local d
+  d=$(stale_head "$1")
+  [ -z "$d" ] || die "in $(show "$1"), origin/HEAD points at $d, which origin no longer has (was its default branch renamed?). Update it: git -C \"$(show "$1")\" remote set-head origin -a, then run this again"
+}
+# A new repo: no origin yet, or an origin with no branches. Its default branch is the clone's own
+# branch (main when HEAD says nothing). Prints nothing otherwise.
+new_repo_default() {
+  local d
+  if has_origin "$1" && [ -n "$(git -C "$1" ls-remote --heads origin 2>/dev/null)" ]; then return 0; fi
+  d=$(git -C "$1" symbolic-ref -q --short HEAD)
+  printf '%s' "${d:-main}"
+}
+
+# main_checkout_of <folder in a repo>: the clone's own folder, the one that holds .git.
+main_checkout_of() {
+  local common abs
+  common=$(git -C "$1" rev-parse --git-common-dir 2>/dev/null) || die "$(show "$1") isn't inside a git repo"
+  abs=$(cd "$1" 2>/dev/null && cd "$common" 2>/dev/null && pwd -P) || die "can't find the git folder of $(show "$1")"
+  [ "$(basename "$abs")" = .git ] || die "$(show "$1") keeps its git folder elsewhere ($(show "$abs")), which last-drinks doesn't handle"
+  canon "$(dirname "$abs")"
+}
+# repo_dir <name or path>: the main checkout it means.
+repo_dir() {
+  local arg="$1" root
+  [ -n "$arg" ] || bad "which repo? Pass the path to a clone, or a folder name under the repos setting"
+  if [ -d "$arg" ]; then
+    arg=$(canon "$arg")   # git on Windows can't take a /c/... path that holds an apostrophe
+    git -C "$arg" rev-parse --git-dir >/dev/null 2>&1 || die "$(show "$arg") isn't a git clone"
+    main_checkout_of "$arg"
+    return
+  fi
+  case "$arg" in
+    */*|*\\*|.*) die "$(show "$arg") isn't a git clone" ;;
+  esac
+  root=$(cfg_path repos)
+  [ -n "$root" ] || die "'$arg' isn't a folder here, and the repos setting is empty. Pass the path to the clone, or set repos in $(show "$LD_CONFIG")"
+  [ -d "$root/$arg" ] && git -C "$root/$arg" rev-parse --git-dir >/dev/null 2>&1 || die "$(show "$root/$arg") isn't a git clone"
+  main_checkout_of "$root/$arg"
+}
+wt_root_for() {  # <main checkout> -> where its session worktrees go
+  local r
+  r=$(cfg_path worktrees)
+  [ -n "$r" ] || r=$(canon "$(dirname "$1")/.worktrees")
+  printf '%s' "$r"
+}
+
+# The branch-name pattern, with {prefix}, {date} and {slug} filled in.
+host_prefix() {
+  local h
+  h=$(lower "${COMPUTERNAME:-${HOSTNAME:-$(hostname 2>/dev/null)}}")
+  h=${h%%.*}
+  h=$(printf '%s' "$h" | tr -c 'a-z0-9-' '-' | sed 's/^-*//; s/-*$//')
+  printf '%s' "${h:-session}"
+}
+today() {
+  local tz
+  tz=$(cfg tz)
+  if [ -n "$tz" ]; then TZ="$tz" date +%F; else date +%F; fi
+}
+branch_name() {  # <slug>
+  local pattern prefix b
+  pattern=$(cfg branch); [ -n "$pattern" ] || pattern="{prefix}/{date}-{slug}"
+  prefix=$(cfg prefix); [ -n "$prefix" ] || prefix=$(host_prefix)
+  b="$pattern"
+  b="${b//\{prefix\}/$prefix}"
+  b="${b//\{date\}/$(today)}"
+  b="${b//\{slug\}/$1}"
+  git check-ref-format --branch "$b" >/dev/null 2>&1 || die "the branch pattern '$pattern' gives '$b', which git won't take as a branch name"
+  printf '%s' "$b"
+}
+# Globs that name session branches. By default, the branch pattern with any prefix, date and slug
+# (so another machine's session branches count), and always Claude Code's worktree-<name>.
+session_globs() {
+  local g
+  g=$(cfg "session branches")
+  if [ -z "$g" ]; then
+    g=$(cfg branch); [ -n "$g" ] || g="{prefix}/{date}-{slug}"
+    g="${g//\{prefix\}/*}"
+    g="${g//\{date\}/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]}"
+    g="${g//\{slug\}/*}"
+  fi
+  printf '%s worktree-*' "$(printf '%s' "$g" | tr ',' ' ')"
+}
+is_session_branch() {  # <branch>
+  local g
+  set -f
+  for g in $(session_globs); do
+    # shellcheck disable=SC2254
+    case "$1" in $g) set +f; return 0 ;; esac
+  done
+  set +f
+  return 1
+}
+
+# Worktree path -> WT, REPO (main checkout), NAME, BRANCH, DEF (default branch) and KIND: here (the
+# clone's own folder), claude (a worktree Claude Code made) or worktree (any other).
+wt_info() {
+  local top
+  [ -d "$1" ] || die "no such folder: $(show "$1")"
+  WT=$(canon "$1")
+  top=$(git -C "$WT" rev-parse --show-toplevel 2>/dev/null) || die "$(show "$WT") isn't inside a git worktree"
+  [ "$(norm "$top")" = "$(norm "$WT")" ] || die "pass the worktree's top folder: $(show "$top")"
+  REPO=$(main_checkout_of "$WT")
+  NAME=$(basename "$REPO")
+  BRANCH=$(git -C "$WT" symbolic-ref -q --short HEAD) || die "$(show "$WT") isn't on a branch (detached HEAD)"
+  stale_head_or_die "$REPO"
+  DEF=$(default_branch "$REPO")
+  if [ -z "$DEF" ]; then
+    has_origin "$REPO" || die "$NAME has no origin yet, so there's nowhere to land or park. Create the remote repo, then: git -C \"$(show "$REPO")\" remote add origin <url>, and run this again. Until then the work stays on $BRANCH in $(show "$WT")"
+    DEF=$(new_repo_default "$REPO")
+    [ -n "$DEF" ] || die "can't tell the default branch of $(show "$REPO")"
+  fi
+  if [ "$(norm "$REPO")" = "$(norm "$WT")" ]; then
+    KIND=here
+    [ "$BRANCH" != "$DEF" ] || die "$(show "$WT") is on $DEF itself. Work goes on a branch of its own: $SELF start \"$(show "$WT")\" <slug> --here"
+  else
+    case "$(norm "$WT")" in */.claude/worktrees/*) KIND=claude ;; *) KIND=worktree ;; esac
+    [ "$BRANCH" != "$DEF" ] || die "$(show "$WT") is on $DEF itself. A session's worktree is on a branch of its own"
+  fi
+}
+
+clean_or_die() {
+  local dirty
+  if git -C "$WT" rev-parse -q --verify MERGE_HEAD >/dev/null; then
+    die "a merge is in progress in $(show "$WT"). Finish it (git -C \"$(show "$WT")\" add <files>, then commit --no-edit) or abort it (merge --abort), then run this again"
+  fi
+  dirty=$(git -C "$WT" status --porcelain)
+  if [ -n "$dirty" ]; then
+    printf '%s\n' "$dirty" | sed 's/^/  /' >&2
+    die "$(show "$WT") has uncommitted changes (above). Commit them by path, or remove them, then run this again"
+  fi
+}
+
+# Fast-forward the clone's own folder when it's on its default branch and git can do that without
+# touching uncommitted edits. Otherwise say so and leave it: someone may be using it.
+refresh_main() {  # <repo dir> <default branch>
+  local cur behind
+  cur=$(git -C "$1" symbolic-ref -q --short HEAD)
+  if [ "$cur" != "$2" ]; then
+    say "  $(show "$1") is on ${cur:-a detached HEAD}, not $2: left alone."
+    return 0
+  fi
+  if ! git -C "$1" rev-parse -q --verify HEAD >/dev/null; then  # a new repo's folder, no commits yet
+    git -C "$1" rev-parse -q --verify "origin/$2" >/dev/null || return 0
+    if git -C "$1" merge -q --ff-only "origin/$2" >/dev/null 2>&1; then
+      say "  $(show "$1") had no commits: it now has origin/$2."
+    else
+      say "  $(show "$1") has no commits, and files in it are in the way of origin/$2: left alone. Look at them, then: git -C \"$(show "$1")\" merge --ff-only origin/$2"
+    fi
+    return 0
+  fi
+  behind=$(git -C "$1" rev-list --count "HEAD..origin/$2" 2>/dev/null) || return 0
+  [ "$behind" != 0 ] || return 0
+  if git -C "$1" merge -q --ff-only "origin/$2" >/dev/null 2>&1; then
+    say "  Fast-forwarded $(show "$1") by $behind commit(s)."
+  else
+    say "  Couldn't fast-forward $(show "$1") (uncommitted edits or local commits are in the way): left alone."
+  fi
+}
+
+worktree_list() {  # <repo dir> -> "path<TAB>branch<TAB>flag" per worktree, the main checkout first
+  git -C "$1" worktree list --porcelain | awk '
+    /^worktree / { if (p != "") print p "\t" b "\t" f; p = substr($0, 10); b = "(detached)"; f = "" }
+    /^branch /   { b = substr($0, 8); sub(/^refs\/heads\//, "", b) }
+    /^prunable/  { f = "prunable" }
+    END          { if (p != "") print p "\t" b "\t" f }'
+}
+worktree_of() {  # <repo dir> <branch> -> the path where that branch is checked out, if anywhere
+  worktree_list "$1" | awk -F '\t' -v b="$2" '$2 == b { print $1; exit }'
+}
+
+hints() {  # <worktree>
+  [ ! -f "$1/pyproject.toml" ] || say "Python: set up the worktree's own environment before running tests (it doesn't share the clone's)."
+  [ ! -f "$1/package.json" ] || say "Node: install packages in the worktree before running anything."
+  say "Not in the worktree: files git ignores (.env files, local data, virtual environments). Those stay in $(show "$REPO")."
+}
+
+# Removes $WT, then its session folder when that's empty and directly under the worktrees folder.
+remove_worktree() {
+  local out session_dir
+  session_dir=$(dirname "$WT")
+  cd "$REPO" 2>/dev/null || cd / || true
+  if ! out=$(git -C "$REPO" worktree remove "$WT" 2>&1); then
+    printf '%s\n' "$out" >&2
+    die "couldn't remove $(show "$WT"). A shell, editor or test run with a file or folder open there blocks it: close it and run this again. If the folder is already half gone: git -C \"$(show "$REPO")\" worktree prune, then delete what's left"
+  fi
+  if [ -e "$WT" ]; then
+    say "  git let go of the worktree, but $(show "$WT") is still there: something git doesn't own is inside (a link or a junction?). Look before deleting it."
+  fi
+  if [ "$(norm "$(dirname "$session_dir")")" = "$(norm "$(wt_root_for "$REPO")")" ]; then
+    rmdir "$session_dir" 2>/dev/null || true
+  fi
+}
+
+# Merge origin/$DEF into $BRANCH in $WT. 0 = done (MERGED_IN says how many commits came in),
+# 1 = conflict, left in the worktree for the session to resolve.
+MERGED_IN=0
+merge_default() {
+  local files
+  MERGED_IN=$(git -C "$WT" rev-list --count "HEAD..origin/$DEF")
+  [ "$MERGED_IN" != 0 ] || return 0
+  if git -C "$WT" merge -q --no-edit "origin/$DEF" >/dev/null 2>&1; then
+    say "Merged $MERGED_IN new commit(s) from origin/$DEF into $BRANCH."
+    return 0
+  fi
+  files=$(git -C "$WT" diff --name-only --diff-filter=U)
+  if [ -z "$files" ]; then
+    git -C "$WT" merge --abort >/dev/null 2>&1
+    die "merging origin/$DEF into $BRANCH failed with no conflict to resolve. Run 'git -C \"$(show "$WT")\" merge origin/$DEF' to see why"
+  fi
+  say "Conflict merging origin/$DEF into $BRANCH, in:"
+  printf '%s\n' "$files" | sed 's/^/  /'
+  say "Resolve them in $(show "$WT"). Where both sides added lines (table rows, list items), keep both."
+  say "Then: git -C \"$(show "$WT")\" add <files> && git -C \"$(show "$WT")\" commit --no-edit, and run the same command again."
+  say "To back out instead: git -C \"$(show "$WT")\" merge --abort"
+  return 1
+}
+
+# The repo's own check before anything is pushed: its "before landing" setting, run in the
+# worktree after origin/$DEF is merged in. A failure refuses the landing.
+land_gates() {
+  local cmd rc
+  cmd=$(cfg_repo "$NAME" "before landing")
+  [ -n "$cmd" ] || return 0
+  say "Before landing: running $cmd"
+  ( cd "$WT" && LD_WORKTREE="$WT" LD_REPO="$REPO" LD_BRANCH="$BRANCH" LD_DEFAULT="$DEF" LD_BASE="origin/$DEF" \
+      bash -c "$cmd" ) 2>&1 | sed 's/^/  | /'
+  rc=${PIPESTATUS[0]}
+  [ "$rc" = 0 ] || die "the before-landing check failed (exit $rc, above), so $BRANCH isn't landed"
+  if [ -n "$(git -C "$WT" status --porcelain)" ]; then
+    git -C "$WT" status --porcelain | sed 's/^/  /' >&2
+    die "the before-landing check changed files in the worktree (above), so the tree it checked isn't the one that would land. Nothing was pushed. A check shouldn't edit files: commit the changes if they belong, or remove them, then land again"
+  fi
+  say "Before landing: passed."
+}
+
+# Secret-shaped values: gitleaks when it's installed, the built-in patterns otherwise. Prints
+# "file:line: [kind]" for each, never any of the line itself. 0 clean, 1 found some, 2 couldn't run.
+#   scan_changes <worktree> staged       the staged lines
+#   scan_changes <worktree> all          everything HEAD holds (a first push, with no base)
+#   scan_changes <worktree> <base>       what <base>..HEAD adds
+scan_changes() {
+  local wt="$1" what="$2" diff out rc report opts
+  if [ "$(lower "${LAST_DRINKS_GITLEAKS:-auto}")" != off ] && command -v gitleaks >/dev/null 2>&1; then
+    report=$(mktemp "${TMPDIR:-/tmp}/last-drinks-scan.XXXXXX") || return 2
+    if [ "$what" = staged ]; then
+      (cd "$wt" && gitleaks git --staged --redact --no-banner --exit-code 9 --report-format json --report-path "$(canon "$report")" >/dev/null 2>&1); rc=$?
+    else
+      opts="$what..HEAD"; [ "$what" != all ] || opts=HEAD
+      (cd "$wt" && gitleaks git --log-opts="$opts" --redact --no-banner --exit-code 9 --report-format json --report-path "$(canon "$report")" >/dev/null 2>&1); rc=$?
+    fi
+    if [ "$rc" = 0 ] || [ "$rc" = 9 ]; then
+      # The report holds each finding's File, StartLine and RuleID; Match and Secret are redacted,
+      # and none of it but those three fields is printed.
+      out=$(awk -F'"' '
+        /"StartLine":/ { line = $0; gsub(/[^0-9]/, "", line) }
+        /"File":/      { file = $4 }
+        /"RuleID":/    { print file ":" line ": [" $4 "]" }' "$report")
+      rm -f "$report"
+      [ "$rc" = 0 ] && return 0
+      printf '%s\n' "${out:-(gitleaks found something; its report gave no location)}"
+      return 1
+    fi
+    rm -f "$report"
+    say "gitleaks couldn't run here (exit $rc), so the built-in patterns are used." >&2
+  fi
+  if [ "$what" = staged ]; then
+    diff=$(git -C "$wt" diff --cached -U0 --no-color --no-ext-diff) || return 2
+  else
+    [ "$what" != all ] || what=$(git -C "$wt" hash-object -t tree /dev/null) || return 2   # the empty tree
+    diff=$(git -C "$wt" diff -U0 --no-color --no-ext-diff "$what" HEAD) || return 2
+  fi
+  out=$(printf '%s\n' "$diff" | awk -f "$SCRIPTS/leak-scan.awk") || return 2
+  [ -n "$out" ] || return 0
+  printf '%s\n' "$out"
+  return 1
+}
+# Before pushing: scan what the branch adds to origin/$DEF, which may include commits made on
+# another machine or in a cloud session that no check ever saw.
+scan_landing() {  # [all]: everything HEAD holds, for a first push
+  local out rc
+  if [ "$NOSCAN" = 1 ]; then say "Secret scan of what lands: skipped (--no-scan)."; return 0; fi
+  out=$(scan_changes "$WT" "${1:-origin/$DEF}"); rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) printf '%s\n' "$out" | sed 's/^/  /' >&2
+       die "what $BRANCH adds to $DEF has secret-shaped values (above), so nothing was pushed. Look at each: a real secret has to come out of the branch's history, which is the user's call. If none is real (test fixtures, examples), land again with --no-scan" ;;
+    *) die "the secret scan of what $BRANCH adds couldn't run, so nothing was pushed. Run it with: $SELF check, or land again with --no-scan once you've looked at the changes yourself" ;;
+  esac
+}
+
+merge_title() {
+  local label style
+  style=$(lower "$(cfg_repo "$NAME" title)")
+  if [ "$style" = short ]; then
+    printf 'Merge %s' "$(printf '%s' "$BRANCH" | sed -E 's#^[^/]+/##; s#^[0-9]{4}-[0-9]{2}-[0-9]{2}-##')"
+    return
+  fi
+  label=$(cfg label)
+  if [ -n "$label" ]; then printf 'Merge %s (landed on %s)' "$BRANCH" "$label"; else printf 'Merge %s' "$BRANCH"; fi
+}
+
+# Land with a merge commit on top of origin/$DEF. The branch already holds origin/$DEF
+# (merge_default), so the merge's tree is the branch's tree, and commit-tree builds it without
+# touching any working folder. Never a rebase or a force push.
+land_merge() {
+  local ahead try commit out came_in=0 title before heads
+  if ! git -C "$WT" rev-parse -q --verify "refs/remotes/origin/$DEF" >/dev/null; then
+    # An origin with no branches yet: this branch becomes its first $DEF. A push to a missing
+    # branch can't overwrite anything. Only when origin really has no branches.
+    heads=$(git -C "$REPO" ls-remote --heads origin) || die "can't reach origin to see its branches"
+    [ -z "$heads" ] || die "origin has branches, but none called $DEF. Check its default branch (git -C \"$(show "$REPO")\" remote set-head origin -a), then run this again"
+    git -C "$WT" rev-parse -q --verify HEAD >/dev/null || die "$BRANCH has no commits yet: nothing to land"
+    land_gates
+    scan_landing all
+    git -C "$WT" push -q origin "HEAD:refs/heads/$DEF" || die "the first push of $DEF to origin failed"
+    fetch "$REPO"
+    git -C "$REPO" remote set-head origin "$DEF" >/dev/null 2>&1 || true
+    say "Landed $BRANCH as origin's first $DEF ($(git -C "$WT" rev-parse --short HEAD)): it had no branches yet."
+    return 0
+  fi
+  ahead=$(git -C "$WT" rev-list --count "origin/$DEF..HEAD")
+  if [ "$ahead" = 0 ]; then
+    say "Nothing to land: $BRANCH has no commits that origin/$DEF lacks."
+    return 0
+  fi
+  title=$(merge_title)
+  for try in 1 2 3; do
+    merge_default || exit 1
+    came_in=$((came_in + MERGED_IN))
+    # Check the tree that will land: the first time round, and again if origin/$DEF brought more.
+    if [ "$try" = 1 ] || [ "$MERGED_IN" != 0 ]; then land_gates; scan_landing; fi
+    git -C "$WT" merge-base --is-ancestor "origin/$DEF" HEAD || die "origin/$DEF isn't in $BRANCH after merging it; stopping"
+    before=$(git -C "$WT" rev-parse "origin/$DEF")
+    if [ -n "$SUMMARY" ]; then
+      commit=$(git -C "$WT" commit-tree "HEAD^{tree}" -p "origin/$DEF" -p HEAD -m "$title" -m "$SUMMARY") || die "git commit-tree failed"
+    else
+      commit=$(git -C "$WT" commit-tree "HEAD^{tree}" -p "origin/$DEF" -p HEAD -m "$title") || die "git commit-tree failed"
+    fi
+    if out=$(git -C "$WT" push -q origin "$commit:refs/heads/$DEF" 2>&1); then
+      git -C "$WT" merge -q --ff-only "$commit" >/dev/null 2>&1 || die "landed as $(printf '%.7s' "$commit"), but couldn't move $BRANCH onto it"
+      fetch "$REPO"
+      say "Landed $BRANCH on $DEF as $(printf '%.7s' "$commit")."
+      if [ "$came_in" != 0 ]; then
+        say "  $came_in commit(s) from origin/$DEF came in on the way. If they touch what you changed, run the checks again."
+      fi
+      return 0
+    fi
+    case "$out" in
+      *non-fast-forward*|*"fetch first"*|*"stale info"*|*"cannot lock ref"*|*"failed to update ref"*|*"incorrect old value"*)
+        # Another landing got there first, or is landing right now. Retry only once origin has
+        # moved; otherwise the refusal is something else.
+        fetch "$REPO"
+        if [ "$(git -C "$WT" rev-parse "origin/$DEF")" = "$before" ]; then
+          sleep 2; fetch "$REPO"
+          if [ "$(git -C "$WT" rev-parse "origin/$DEF")" = "$before" ]; then
+            printf '%s\n' "$out" >&2
+            die "the push to origin/$DEF was refused (above), and origin/$DEF hasn't moved"
+          fi
+        fi
+        say "origin/$DEF moved while landing; trying again ($try of 3)." ;;
+      *)
+        printf '%s\n' "$out" >&2
+        die "the push to origin/$DEF was refused (above)" ;;
+    esac
+  done
+  die "couldn't land after 3 tries: origin/$DEF keeps moving. Run this again in a minute"
+}
+
+# "STATE HEADSHA BASE" of the pull request gh finds for $BRANCH (an open one first, else the newest).
+pr_head_state() {
+  (cd "$WT" && gh pr view "$BRANCH" --json state,headRefOid,baseRefName \
+    --jq '.state + " " + .headRefOid + " " + .baseRefName') 2>/dev/null
+}
+# A pull request counts as landed only when it merged into $DEF at this branch's HEAD. After a
+# land and more commits, or a branch name used again, gh finds the older merged one, and the
+# commits since aren't on $DEF.
+pr_merged() { [ "$(pr_head_state)" = "MERGED $(git -C "$WT" rev-parse HEAD) $DEF" ]; }
+# True when merging HEAD into origin/$DEF would leave $DEF's tree as it is.
+adds_nothing() {
+  local tree
+  # The usual case (a land, then a sync that brought only $DEF's commits) needs no merge-tree.
+  [ "$(git -C "$WT" rev-parse "HEAD^{tree}")" != "$(git -C "$WT" rev-parse "origin/$DEF^{tree}")" ] || return 0
+  tree=$(git -C "$WT" merge-tree --write-tree "origin/$DEF" HEAD 2>/dev/null) || return 1   # git 2.38+
+  [ "$(printf '%s\n' "$tree" | head -n 1)" = "$(git -C "$WT" rev-parse "origin/$DEF^{tree}")" ]
+}
+# origin/$BRANCH holds commits this worktree lacks: a suggestion accepted or "Update branch" on
+# the forge, or another session that resumed and pushed. A push would be refused; say why.
+remote_ahead_or_die() {
+  local remote
+  remote=$(git -C "$REPO" rev-parse -q --verify "refs/remotes/origin/$BRANCH") || return 0
+  git -C "$WT" merge-base --is-ancestor "$remote" HEAD && return 0
+  die "origin/$BRANCH has commits that $(show "$WT") doesn't (a suggestion or \"Update branch\" on the website, or another session's push?). See them: git -C \"$(show "$WT")\" log HEAD..origin/$BRANCH. Merge them in, run the checks, then run this again"
+}
+
+# Repos set to land through pull requests: push, open the pull request if there isn't one, and
+# squash-merge it.
+land_pr() {
+  local ahead url title number
+  local -a subject
+  command -v gh >/dev/null 2>&1 || die "$NAME lands through pull requests, and that needs the GitHub CLI (gh)"
+  ahead=$(git -C "$WT" rev-list --count "origin/$DEF..HEAD")
+  if [ "$ahead" = 0 ]; then
+    say "Nothing to land: $BRANCH has no commits that origin/$DEF lacks."
+    return 0
+  fi
+  remote_ahead_or_die
+  merge_default || exit 1
+  land_gates
+  scan_landing
+  git -C "$WT" push -q -u origin "$BRANCH" || die "couldn't push $BRANCH"
+  url=$( (cd "$WT" && gh pr view "$BRANCH" --json url,state --jq 'select(.state == "OPEN") | .url') 2>/dev/null)
+  if [ -z "$url" ]; then
+    if [ -n "$SUMMARY" ]; then
+      url=$(cd "$WT" && gh pr create --base "$DEF" --head "$BRANCH" --title "$SUMMARY" \
+        --body "Session branch \`$BRANCH\`, landed with last-drinks.") || die "gh pr create failed"
+    else
+      url=$(cd "$WT" && gh pr create --base "$DEF" --head "$BRANCH" --fill) || die "gh pr create failed"
+    fi
+  fi
+  # Name the squash commit after the pull request. Without --subject, GitHub uses a one-commit
+  # pull request's own commit subject. Address it by URL: a reused name has an older one too.
+  title=$( (cd "$WT" && gh pr view "$url" --json title --jq .title) 2>/dev/null)
+  number=$( (cd "$WT" && gh pr view "$url" --json number --jq .number) 2>/dev/null)
+  subject=()
+  if [ -n "$title" ] && [[ "$number" =~ ^[0-9]+$ ]]; then subject=(--subject "$title (#$number)"); fi
+  if (cd "$WT" && gh pr merge "$url" --squash ${subject[@]+"${subject[@]}"} >/dev/null); then
+    fetch "$REPO"
+    say "Landed $BRANCH on $DEF: squash-merged $url"
+  else
+    die "opened $url but couldn't merge it yet (checks still running, or a review required). Wait for them (gh pr checks $url --watch), then run this again"
+  fi
+}
+
+land_mode() {  # merge, pr or park, from the repo's "land" setting
+  local m
+  m=$(lower "$(cfg_repo "$NAME" land)")
+  case "$m" in
+    ""|merge) printf merge ;;
+    pr|"pull request"|pull-request) printf pr ;;
+    park|"park only") printf park ;;
+    *) die "the land setting for $NAME is '$m'; use merge, pr or park" ;;
+  esac
+}
+refuse_park_only() {
+  [ "$(land_mode)" != park ] || die "$NAME is set to park only, so last-drinks doesn't land it. Park it ($SELF park \"$(show "$WT")\") and merge it yourself"
+}
+
+# Only a session's own branch is landed, parked or deleted: one the session branches globs match.
+# A long-lived branch such as develop holds commits that aren't all meant for the default branch.
+session_or_die() {  # <what: land, finish or park>
+  [ "$ANY" = 1 ] && return 0
+  is_session_branch "$BRANCH" && return 0
+  die "$BRANCH isn't a session branch (those match: $(session_globs)), so last-drinks won't $1 it: it may be a long-lived branch whose commits aren't all meant for $DEF. That's the user's call. If they say so, run this again with --any-branch"
+}
+
+# Files git ignores in $WT that aren't caches or build output. Removing a worktree deletes ignored
+# files without a word, and a session's worktree is where local notes and outputs live.
+is_regenerable() {  # <path from git ls-files --directory>
+  local part
+  local IFS=/
+  set -f
+  for part in ${1%/}; do
+    case "$part" in
+      .venv|venv|node_modules|__pycache__|.pytest_cache|.mypy_cache|.ruff_cache|.tox|.nox|.cache|.next|.nuxt|.parcel-cache|.turbo|.gradle|dist|build|target|coverage|htmlcov|.coverage|.eggs|*.egg-info|.ipynb_checkpoints|.DS_Store|Thumbs.db|*.pyc)
+        set +f; return 0 ;;
+    esac
+  done
+  set +f
+  return 1
+}
+keep_ignored_or_die() {
+  local keep f
+  [ "$DISCARD" = 1 ] && return 0
+  keep=""
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    is_regenerable "$f" || keep="$keep$f"$'\n'
+  done < <(git -C "$WT" ls-files --others --ignored --exclude-standard --directory 2>/dev/null)
+  [ -n "$keep" ] || return 0
+  printf '%s' "$keep" | head -n 20 | sed 's/^/  /' >&2
+  die "$(show "$WT") holds files git ignores (above), which removing the worktree would delete. Nothing was landed or removed. Move any worth keeping out of the worktree, then run this again with --discard-ignored"
+}
+
+parse_wt_m() {  # <worktree> [-m SUMMARY] [--any-branch] [--discard-ignored] [--no-scan]
+  WTARG=""; SUMMARY=""; ANY=0; DISCARD=0; NOSCAN=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -m) { [ $# -ge 2 ] && [ -n "$2" ]; } || bad "-m needs a one-line summary"
+          SUMMARY="$2"; shift 2 ;;
+      --any-branch) ANY=1; shift ;;
+      --discard-ignored) DISCARD=1; shift ;;
+      --no-scan) NOSCAN=1; shift ;;
+      -*) bad "unknown option: $1" ;;
+      *)  [ -z "$WTARG" ] || bad "one worktree at a time"
+          WTARG="$1"; shift ;;
+    esac
+  done
+  [ -n "$WTARG" ] || bad "which worktree? Pass the path that start printed ($SELF status lists them)"
+}
+
+cmd_start() {
+  local name="" slug="" from="" here=0 repo def branch wt base cur
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from) [ $# -ge 2 ] || bad "--from needs a value"; from="$2"; shift 2 ;;
+      --here) here=1; shift ;;
+      -*) bad "start: unknown option $1" ;;
+      *) if [ -z "$name" ]; then name="$1"; elif [ -z "$slug" ]; then slug="$1"; else bad "start: too many arguments"; fi
+         shift ;;
+    esac
+  done
+  { [ -n "$name" ] && [ -n "$slug" ]; } || bad "usage: $SELF start <repo> <slug> [--from REF] [--here]"
+  # The default pattern puts the date in front, so a slug that starts with one would carry it twice.
+  if [[ "$slug" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-(.+)$ ]]; then
+    slug="${BASH_REMATCH[1]}"
+    say "The branch name gets the date by itself, so the slug is $slug."
+  fi
+  [[ "$slug" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || bad "slug '$slug': lowercase letters, digits and dashes, at most 40 characters"
+  repo=$(repo_dir "$name") || exit $?   # die inside $(...) only ends the subshell
+  REPO="$repo"; name=$(basename "$repo")
+  branch=$(branch_name "$slug") || exit $?
+  wt="$(wt_root_for "$repo")/$(printf '%s' "$branch" | tr '/' '-')/$name"
+  if [ "$here" = 0 ] && [ -e "$wt" ]; then
+    if [ "$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null)" = "$branch" ]; then
+      say "Already started: $branch"
+      say "Worktree: $(show "$wt")"
+      return 0
+    fi
+    die "$(show "$wt") already exists but isn't on $branch. Look at it, or pick another slug"
+  fi
+  ! has_origin "$repo" || fetch "$repo"
+  stale_head_or_die "$repo"
+  def=$(default_branch "$repo")
+  if git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null \
+     || git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$branch" >/dev/null; then
+    die "branch $branch already exists (another session's?). Pick another slug, or open it with: $SELF resume \"$(show "$repo")\" $branch"
+  fi
+  if [ "$here" = 1 ]; then
+    # One session in the clone's own folder: a branch in place, carrying any uncommitted work.
+    [ -n "$def" ] || def=$(new_repo_default "$repo")
+    cur=$(git -C "$repo" symbolic-ref -q --short HEAD)
+    if [ "$cur" != "$def" ]; then
+      if [ -n "$cur" ] && is_session_branch "$cur"; then
+        die "$(show "$repo") is already on the session branch $cur: work there, and the close lands it"
+      fi
+      die "$(show "$repo") is on ${cur:-a detached HEAD}, not $def. That isn't a session branch, so the close won't land it. Ask the user what to do with it, or start a worktree instead: $SELF start \"$(show "$repo")\" $slug"
+    fi
+    if [ -n "$from" ]; then
+      git -C "$repo" switch -q -c "$branch" "$from" || die "couldn't start $branch from $from in $(show "$repo")"
+    else
+      git -C "$repo" switch -q -c "$branch" || die "couldn't start $branch in $(show "$repo")"
+    fi
+    say "Started $branch in $(show "$repo") itself, from ${from:-its $def}. Uncommitted work came along."
+    say "Worktree: $(show "$repo")"
+    return 0
+  fi
+  if [ -z "$def" ]; then
+    # A new repo (no origin, or an empty one): start from its local default branch, or as an empty
+    # branch when it has no commits at all. land pushes origin's first default branch.
+    def=$(new_repo_default "$repo")
+    [ -n "$def" ] || die "can't tell the default branch of $(show "$repo")"
+    if [ -z "$from" ]; then
+      if git -C "$repo" rev-parse -q --verify "refs/heads/$def" >/dev/null; then from=$def; else from=--orphan; fi
+    fi
+    say "$name has no branches on origin yet: starting from $( [ "$from" = --orphan ] && printf 'an empty branch' || printf '%s' "$from")."
+  fi
+  base="${from:-origin/$def}"
+  mkdir -p "$(dirname "$wt")" || die "can't create $(show "$(dirname "$wt")")"
+  if [ "$base" = --orphan ]; then
+    git -C "$repo" worktree add -q --orphan -b "$branch" "$wt" || die "git worktree add --orphan failed (it needs git 2.42 or later)"
+    base="nothing (an empty branch)"
+  else
+    git -C "$repo" rev-parse -q --verify "$base^{commit}" >/dev/null || die "no such base: $base"
+    git -C "$repo" worktree add -q --no-track -b "$branch" "$wt" "$base" || die "git worktree add failed"
+  fi
+  wt=$(canon "$wt")
+  refresh_main "$repo" "$def"
+  say "Started $branch from $base ($(git -C "$wt" rev-parse -q --short --verify HEAD || printf 'no commits yet'))."
+  say "Worktree: $(show "$wt")"
+  say "Use that folder for every read, edit, test run and git command. Commit by path."
+  hints "$wt"
+}
+
+cmd_resume() {
+  local name="" branch="" here=0 repo def at wt cur
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --here) here=1; shift ;;
+      -*) bad "resume: unknown option $1" ;;
+      *) if [ -z "$name" ]; then name="$1"; elif [ -z "$branch" ]; then branch="$1"; else bad "resume: too many arguments"; fi
+         shift ;;
+    esac
+  done
+  { [ -n "$name" ] && [ -n "$branch" ]; } || bad "usage: $SELF resume <repo> <branch> [--here]"
+  repo=$(repo_dir "$name") || exit $?
+  REPO="$repo"; name=$(basename "$repo")
+  fetch "$repo"
+  stale_head_or_die "$repo"
+  def=$(default_branch "$repo")
+  [ -n "$def" ] || die "can't tell the default branch of $(show "$repo")"
+  [ "$branch" != "$def" ] || die "$def is the default branch. Start a session branch instead: $SELF start \"$(show "$repo")\" <slug>"
+  at=$(worktree_of "$repo" "$branch")
+  if [ -n "$at" ]; then
+    say "Already open: $branch"
+    say "Worktree: $(show "$at")"
+    return 0
+  fi
+  if [ "$here" = 1 ]; then
+    cur=$(git -C "$repo" symbolic-ref -q --short HEAD)
+    [ "$cur" = "$def" ] || die "$(show "$repo") is on ${cur:-a detached HEAD}, not $def: leave it, or resume in a worktree (without --here)"
+    [ -z "$(git -C "$repo" status --porcelain)" ] || die "$(show "$repo") has uncommitted changes: resume in a worktree (without --here), or deal with them first"
+    if git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
+      git -C "$repo" switch -q "$branch" || die "couldn't switch to $branch"
+    elif git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$branch" >/dev/null; then
+      git -C "$repo" switch -q --track -c "$branch" "origin/$branch" || die "couldn't switch to $branch"
+    else
+      die "no branch $branch here or on origin"
+    fi
+    wt="$repo"
+  else
+    wt="$(wt_root_for "$repo")/$(printf '%s' "$branch" | tr '/' '-')/$name"
+    [ ! -e "$wt" ] || die "$(show "$wt") exists but isn't a worktree of $branch. Look at it first"
+    mkdir -p "$(dirname "$wt")" || die "can't create $(show "$(dirname "$wt")")"
+    if git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
+      git -C "$repo" worktree add -q "$wt" "$branch" || die "git worktree add failed"
+    elif git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$branch" >/dev/null; then
+      git -C "$repo" worktree add -q --track -b "$branch" "$wt" "origin/$branch" || die "git worktree add failed"
+    else
+      rmdir "$(dirname "$wt")" 2>/dev/null
+      die "no branch $branch here or on origin"
+    fi
+    wt=$(canon "$wt")
+  fi
+  if git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$branch" >/dev/null; then
+    if git -C "$wt" merge-base --is-ancestor HEAD "origin/$branch"; then
+      git -C "$wt" merge -q --ff-only "origin/$branch" >/dev/null 2>&1 && say "Brought $branch up to origin/$branch."
+    elif ! git -C "$wt" merge-base --is-ancestor "origin/$branch" HEAD; then
+      say "Warning: $branch here and origin/$branch have both moved. Merge origin/$branch in before going on."
+    fi
+  fi
+  [ "$here" = 1 ] || refresh_main "$repo" "$def"
+  say "Resumed $branch at $(git -C "$wt" rev-parse --short HEAD)."
+  say "Worktree: $(show "$wt")"
+  say "Its last commit, the note the previous session left:"
+  git -C "$wt" log -1 --format='%h %ad %an%n%B' --date=short | sed 's/^/  | /'
+  [ "$here" = 1 ] || hints "$wt"
+}
+
+cmd_sync() {
+  [ $# -eq 1 ] || bad "usage: $SELF sync <worktree>"
+  wt_info "$1"
+  clean_or_die
+  fetch "$REPO"
+  merge_default || exit 1
+  [ "$MERGED_IN" != 0 ] || say "$BRANCH already has everything on origin/$DEF."
+}
+
+cmd_land() {
+  parse_wt_m "$@"
+  wt_info "$WTARG"
+  clean_or_die
+  session_or_die land
+  refuse_park_only
+  fetch "$REPO"
+  if [ "$(land_mode)" = pr ]; then land_pr; else land_merge; fi
+  [ "$KIND" = here ] || refresh_main "$REPO" "$DEF"
+}
+
+# Delete origin/$BRANCH, under a lease on the commit checked, so a push since then survives.
+delete_remote_branch() {  # <sha it was at>
+  [ -n "$1" ] || return 0
+  git -C "$REPO" push -q --force-with-lease="refs/heads/$BRANCH:$1" origin --delete "$BRANCH" >/dev/null 2>&1 \
+    || say "  Couldn't delete origin/$BRANCH (it may have moved since the check): look at it, then delete it yourself."
+}
+
+cmd_finish() {
+  local landed=0 st="" head="" base="" remote_sha="" keep=0
+  parse_wt_m "$@"
+  wt_info "$WTARG"
+  clean_or_die
+  session_or_die finish
+  refuse_park_only
+  [ "$KIND" != worktree ] || keep_ignored_or_die
+  # A branch landed with --any-branch isn't a session's to delete: it lands, and stays.
+  is_session_branch "$BRANCH" || keep=1
+  fetch "$REPO"
+  if [ "$(land_mode)" = pr ]; then
+    if [ "$(git -C "$WT" rev-list --count "origin/$DEF..HEAD")" = 0 ] || pr_merged; then landed=1; fi
+    if [ "$landed" = 0 ]; then
+      read -r st head base <<<"$(pr_head_state)"
+      if [ "$st" = MERGED ] && [ "$base" = "$DEF" ] && adds_nothing; then
+        say "$BRANCH's pull request merged at $(printf '%.7s' "$head"), and nothing since then adds to $DEF: nothing new to land."
+        landed=1
+      else
+        if [ "$st" = MERGED ]; then
+          say "An earlier pull request for $BRANCH merged, but not this commit into $DEF. What's here isn't on $DEF, so it goes in a new one."
+        fi
+        land_pr
+        if [ "$(git -C "$WT" rev-list --count "origin/$DEF..HEAD")" = 0 ] || pr_merged; then landed=1; fi
+      fi
+    fi
+    [ "$landed" = 1 ] || die "$BRANCH isn't merged yet; nothing removed"
+  else
+    git -C "$WT" merge-base --is-ancestor HEAD "origin/$DEF" 2>/dev/null || land_merge
+    git -C "$WT" merge-base --is-ancestor HEAD "origin/$DEF" || die "$BRANCH still isn't on origin/$DEF; nothing removed"
+  fi
+  # Delete origin/$BRANCH only if everything on it is in HEAD: another session may have resumed
+  # this branch and pushed commits there since this worktree last did.
+  fetch "$REPO"
+  if remote_sha=$(git -C "$REPO" rev-parse -q --verify "refs/remotes/origin/$BRANCH"); then
+    git -C "$WT" merge-base --is-ancestor "$remote_sha" HEAD \
+      || die "origin/$BRANCH has commits that $(show "$WT") doesn't (another session resumed it and pushed?), so nothing was removed. See them: git -C \"$(show "$WT")\" log HEAD..origin/$BRANCH. Merge them in and land again, or find out whose they are"
+  else
+    remote_sha=""
+  fi
+  [ "$keep" = 0 ] || remote_sha=""
+  case "$KIND" in
+    here)
+      git -C "$WT" switch -q "$DEF" || die "landed, but couldn't switch $(show "$WT") back to $DEF"
+      git -C "$WT" merge -q --ff-only "origin/$DEF" >/dev/null 2>&1 || say "  $DEF here couldn't be fast-forwarded to origin/$DEF: left as it is."
+      if [ "$keep" = 1 ]; then
+        say "Finished $BRANCH: it's on $DEF, and $(show "$WT") is back on $DEF. $BRANCH isn't a session branch, so it stays."
+      else
+        git -C "$REPO" branch -q -D "$BRANCH" >/dev/null 2>&1 || say "  Couldn't delete the local branch $BRANCH: delete it yourself."
+        delete_remote_branch "$remote_sha"
+        say "Finished $BRANCH: $(show "$WT") is back on $DEF, and the branch is deleted."
+      fi ;;
+    claude)
+      delete_remote_branch "$remote_sha"
+      say "Finished $BRANCH: it's on $DEF. This worktree is Claude Code's own, and the session is standing in it,"
+      say "  so it stays for now. When you exit Claude Code, choose to remove it." ;;
+    *)
+      refresh_main "$REPO" "$DEF"
+      remove_worktree
+      if [ "$keep" = 1 ]; then
+        say "Finished $BRANCH: it's on $DEF, and the worktree is removed. $BRANCH isn't a session branch, so it stays."
+      else
+        git -C "$REPO" branch -q -D "$BRANCH" >/dev/null 2>&1 || say "  Couldn't delete the local branch $BRANCH: delete it yourself."
+        delete_remote_branch "$remote_sha"
+        say "Finished $BRANCH: worktree and branch removed."
+      fi ;;
+  esac
+}
+
+cmd_park() {
+  parse_wt_m "$@"
+  [ -z "$SUMMARY" ] || bad "park takes no -m: the branch's last commit message is its note"
+  wt_info "$WTARG"
+  clean_or_die
+  session_or_die park
+  [ "$KIND" != worktree ] || keep_ignored_or_die
+  fetch "$REPO"
+  remote_ahead_or_die
+  git -C "$WT" push -q -u origin "$BRANCH" || die "couldn't push $BRANCH; nothing removed"
+  say "Parked $BRANCH at $(git -C "$WT" rev-parse --short HEAD), pushed to origin."
+  say "Its last commit message, which is what the next session reads:"
+  git -C "$WT" log -1 --format='%B' | sed 's/^/  | /'
+  case "$KIND" in
+    here)
+      git -C "$WT" switch -q "$DEF" || die "parked, but couldn't switch $(show "$WT") back to $DEF"
+      git -C "$WT" merge -q --ff-only "origin/$DEF" >/dev/null 2>&1 || true
+      say "$(show "$WT") is back on $DEF."
+      say "Resume with: $SELF resume \"$(show "$REPO")\" $BRANCH --here" ;;
+    claude)
+      say "This worktree is Claude Code's own. When you exit, removing it is safe: the branch is on origin."
+      say "Resume with: $SELF resume \"$(show "$REPO")\" $BRANCH" ;;
+    *)
+      remove_worktree
+      say "Resume with: $SELF resume \"$(show "$REPO")\" $BRANCH" ;;
+  esac
+}
+
+# Delete a leftover branch only when its work is already in the default branch: merged (an
+# ancestor of origin/<default>), or squash-merged as the named commit (that commit is on
+# origin/<default> and makes the same change as the branch). Each copy, local and on origin, is
+# checked. Never the default branch, never one a worktree has checked out.
+patch_of() { git -C "$1" diff "$2" "$3" | git patch-id --stable | cut -d' ' -f1; }
+cmd_prune() {
+  local name="" branch="" same="" repo def wt tip base ahead remote_sha
+  local -a tips
+  tips=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --same-as) [ $# -ge 2 ] && [ -n "$2" ] || bad "--same-as needs a commit"; same="$2"; shift 2 ;;
+      -*) bad "prune: unknown option $1" ;;
+      *) if [ -z "$name" ]; then name="$1"; elif [ -z "$branch" ]; then branch="$1"; else bad "prune: too many arguments"; fi
+         shift ;;
+    esac
+  done
+  { [ -n "$name" ] && [ -n "$branch" ]; } || bad "usage: $SELF prune <repo> <branch> [--same-as COMMIT]"
+  repo=$(repo_dir "$name") || exit $?
+  fetch "$repo"
+  stale_head_or_die "$repo"
+  def=$(default_branch "$repo")
+  [ -n "$def" ] || die "can't tell the default branch of $(show "$repo")"
+  { [ "$branch" != "$def" ] && [ "$branch" != HEAD ]; } || die "won't delete $branch"
+  wt=$(worktree_of "$repo" "$branch")
+  [ -z "$wt" ] || die "$branch is checked out in $(show "$wt"): finish or park it from there instead"
+  if git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null; then tips+=("refs/heads/$branch"); fi
+  if git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$branch" >/dev/null; then tips+=("refs/remotes/origin/$branch"); fi
+  [ ${#tips[@]} -gt 0 ] || die "no branch $branch here or on origin"
+  if [ -n "$same" ]; then
+    same=$(git -C "$repo" rev-parse -q --verify "$same^{commit}") || die "no such commit: $same"
+    git -C "$repo" merge-base --is-ancestor "$same" "origin/$def" || die "$(printf '%.7s' "$same") isn't on origin/$def; nothing deleted"
+  fi
+  for tip in "${tips[@]}"; do
+    git -C "$repo" merge-base --is-ancestor "$tip" "origin/$def" && continue
+    ahead=$(git -C "$repo" rev-list --count "origin/$def..$tip")
+    [ -n "$same" ] || die "${tip#refs/} has $ahead commit(s) that origin/$def lacks; nothing deleted. If it was squash-merged, pass --same-as <the squash commit>"
+    base=$(git -C "$repo" merge-base "$same^" "$tip") || die "${tip#refs/} shares no history with $(printf '%.7s' "$same"); nothing deleted"
+    [ "$(patch_of "$repo" "$base" "$tip")" = "$(patch_of "$repo" "$same^" "$same")" ] \
+      || die "${tip#refs/} doesn't make the same change as $(printf '%.7s' "$same"); nothing deleted. Compare: git -C \"$(show "$repo")\" diff $(printf '%.7s' "$same") ${tip#refs/}"
+  done
+  # The remote copy goes first, under a lease on the commit just checked, so a push made since
+  # the fetch survives. If that fails, nothing is deleted.
+  if remote_sha=$(git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$branch"); then
+    git -C "$repo" push -q --force-with-lease="refs/heads/$branch:$remote_sha" origin --delete "$branch" >/dev/null 2>&1 \
+      || die "couldn't delete origin/$branch (did it move since the check?); nothing deleted"
+    say "Deleted origin/$branch."
+  fi
+  if git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
+    git -C "$repo" branch -q -D "$branch" || die "couldn't delete the local $branch"
+    say "Deleted the local $branch."
+  fi
+}
+
+status_repo() {  # <main checkout>; prints only when there's something to report
+  local repo="$1" name def cur dirty path branch flag wdirty ahead where ref day subject b merged root
+  local -a out
+  out=()
+  name=$(basename "$repo")
+  b=$(stale_head "$repo")
+  if [ -n "$b" ]; then
+    say "$name ($(show "$repo")):"
+    say "  origin/HEAD points at $b, which origin no longer has: git -C \"$(show "$repo")\" remote set-head origin -a"
+    return 0
+  fi
+  def=$(default_branch "$repo")
+  [ -n "$def" ] || return 1
+  root=$(wt_root_for "$repo")
+  cur=$(git -C "$repo" symbolic-ref -q --short HEAD)
+  dirty=$(git -C "$repo" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+  [ "$cur" = "$def" ] || out+=("  the clone's own folder is on ${cur:-a detached HEAD}, not $def")
+  [ "$dirty" = 0 ] || out+=("  the clone's own folder has $dirty uncommitted file(s)")
+  while IFS="$(printf '\t')" read -r path branch flag; do
+    [ -n "$path" ] || continue
+    [ "$(norm "$path")" != "$(norm "$repo")" ] || continue
+    if [ "$flag" = prunable ]; then
+      out+=("  worktree $(show "$path") is gone from disk: git -C \"$(show "$repo")\" worktree prune")
+      continue
+    fi
+    wdirty=$(git -C "$path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+    ahead=$(git -C "$path" rev-list --count "origin/$def..HEAD" 2>/dev/null) || ahead="?"
+    where=""
+    inside "$path" "$root" || where=", outside $(show "$root")"
+    out+=("  worktree [$branch] $(show "$path"): $ahead commit(s) not on $def, $wdirty uncommitted$where")
+  done < <(worktree_list "$repo")
+  while IFS="$(printf '\t')" read -r ref day subject; do
+    b="${ref#refs/remotes/origin/}"
+    { [ "$b" != HEAD ] && [ "$b" != "$def" ]; } || continue
+    is_session_branch "$b" || continue
+    out+=("  origin/$b ($day): $subject")
+  done < <(git -C "$repo" for-each-ref --no-merged="refs/remotes/origin/$def" \
+             --format='%(refname)%09%(committerdate:short)%09%(subject)' refs/remotes/origin 2>/dev/null)
+  merged=""
+  while IFS= read -r b; do
+    b="${b#refs/remotes/origin/}"
+    { [ -n "$b" ] && [ "$b" != HEAD ] && [ "$b" != "$def" ]; } || continue
+    is_session_branch "$b" || continue
+    merged="$merged $b"
+  done < <(git -C "$repo" for-each-ref --merged="refs/remotes/origin/$def" --format='%(refname)' refs/remotes/origin 2>/dev/null)
+  [ -z "$merged" ] || out+=("  merged already, can be deleted from origin:$merged")
+  while IFS= read -r b; do
+    [ -n "$b" ] || continue
+    is_session_branch "$b" || continue
+    [ -z "$(worktree_of "$repo" "$b")" ] || continue
+    if ! git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$b" >/dev/null; then
+      out+=("  $b: on this machine only, with no worktree (parked here, or left behind)")
+    elif [ "$(git -C "$repo" rev-list --count "origin/$b..$b")" != 0 ]; then
+      out+=("  $b: has commits origin/$b lacks, with no worktree")
+    fi
+  done < <(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null)
+  [ ${#out[@]} -gt 0 ] || return 1
+  say "$name ($(show "$repo")):"
+  printf '%s\n' "${out[@]}"
+}
+
+cmd_status() {
+  local fetch_first=1 d name shown=0 root skip r
+  local -a repos
+  repos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --no-fetch) fetch_first=0; shift ;;
+      -*) bad "usage: $SELF status [--no-fetch] [repo...]" ;;
+      *) r=$(repo_dir "$1") || exit $?; repos+=("$r"); shift ;;
+    esac
+  done
+  if [ ${#repos[@]} = 0 ]; then
+    root=$(cfg_path repos)
+    if [ -n "$root" ] && [ -d "$root" ]; then
+      skip=" $(cfg skip | tr ',' ' ') "
+      for d in "$root"/*/; do
+        name=$(basename "$d")
+        [ -d "$root/$name/.git" ] || continue
+        case "$skip" in *" $name "*) continue ;; esac
+        repos+=("$(canon "$root/$name")")
+      done
+    elif git rev-parse --git-dir >/dev/null 2>&1; then
+      repos+=("$(main_checkout_of .)")
+    else
+      die "no repos to look at: run this inside a clone, name one ($SELF status <repo>), or set repos in $(show "$LD_CONFIG")"
+    fi
+  fi
+  if [ ${#repos[@]} = 0 ]; then   # bash before 4.4 can't expand an empty array under set -u
+    say "No clones in $(show "$root") (skip leaves out: $(cfg skip | tr ',' ' '))."
+    return 0
+  fi
+  if [ "$fetch_first" = 1 ]; then
+    for r in "${repos[@]}"; do
+      has_origin "$r" || continue
+      git -C "$r" fetch -q --prune --no-auto-maintenance --recurse-submodules=no origin >/dev/null 2>&1 &
+    done
+    wait
+  fi
+  for r in "${repos[@]}"; do status_repo "$r" && shown=1; done
+  [ "$shown" = 1 ] || say "No session worktrees, unmerged session branches or busy clone folders."
+  say ""
+  say "Session branches here match: $(session_globs). A branch's last commit message says what it's for: git -C <repo> log -1 origin/<branch>"
+}
+
+# Secret-shaped values in the staged lines: gitleaks when it's installed, the built-in patterns
+# otherwise. Prints "file:line: [kind]", never any of the line. 0 clean, 1 found some, 2 couldn't run.
+cmd_check() {
+  local wt out rc tool=built-in
+  [ $# -eq 1 ] || bad "usage: $SELF check <worktree>"
+  [ -d "$1" ] || { printf 'last-drinks: no such folder: %s\n' "$(show "$1")" >&2; exit 2; }
+  wt=$(canon "$1")
+  git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 || { printf 'last-drinks: %s\n' "$(show "$wt") isn't a git worktree" >&2; exit 2; }
+  if [ "$(lower "${LAST_DRINKS_GITLEAKS:-auto}")" != off ] && command -v gitleaks >/dev/null 2>&1; then tool=gitleaks; fi
+  out=$(scan_changes "$wt" staged); rc=$?
+  case "$rc" in
+    0) say "check: nothing secret-shaped in the staged changes ($tool)." ;;
+    1) printf '%s\n' "$out"
+       printf 'last-drinks: the staged lines above may hold a secret, so stop before committing. Look at each one in the file: the patterns also catch test fixtures and examples.\n' >&2
+       exit 1 ;;
+    *) printf 'last-drinks: the scan couldn'"'"'t run in %s\n' "$(show "$wt")" >&2; exit 2 ;;
+  esac
+}
+
+cmd_config() {
+  local k v src
+  say "Settings file: $(show "$LD_CONFIG") ($([ -f "$LD_CONFIG" ] && printf 'present' || printf 'not there yet: the defaults below apply'))"
+  for k in repos worktrees prefix branch tz label guard skip "session branches" handoffs; do
+    v=$(cfg "$k"); src="settings file"
+    if [ -z "$v" ]; then
+      src="default"
+      case "$k" in
+        worktrees) v="beside each clone, in .worktrees" ;;
+        prefix) v=$(host_prefix) ;;
+        branch) v="{prefix}/{date}-{slug}" ;;
+        tz) v="the system's" ;;
+        guard) v="off" ;;
+        "session branches") v=$(session_globs) ;;
+        *) v="(none)" ;;
+      esac
+    fi
+    say "  $k: $v ($src)"
+  done
+  say "A new branch today would be named like: $(branch_name example)"
+}
+
+cmd="${1:-help}"
+[ $# -eq 0 ] || shift
+case "$cmd" in
+  start)  cmd_start "$@" ;;
+  resume) cmd_resume "$@" ;;
+  sync)   cmd_sync "$@" ;;
+  land)   cmd_land "$@" ;;
+  finish) cmd_finish "$@" ;;
+  park)   cmd_park "$@" ;;
+  status) cmd_status "$@" ;;
+  prune)  cmd_prune "$@" ;;
+  check)  cmd_check "$@" ;;
+  config) cmd_config "$@" ;;
+  help|-h|--help) awk 'NR > 1 && /^set -u/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0" ;;
+  *) bad "unknown command '$cmd' (try: $SELF help)" ;;
+esac

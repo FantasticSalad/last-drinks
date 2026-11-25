@@ -1,0 +1,154 @@
+# Security
+
+## What this defends against
+
+1. **A close doing something outward the user didn't ask for.** Landing pushes to the default
+   branch, which is the plugin's whole point. Deploying, publishing, releasing or sending
+   anything is not.
+2. **Lost or overwritten work.** A force push, a rebase of pushed commits, a reset, a stash or a
+   clean can destroy work, including another session's.
+3. **A secret landing in history.** A close commits and pushes, so a key in a staged file goes to
+   the remote.
+4. **Text steering the session.** A parked branch's note, a commit message, a file or a web page
+   could ask the session to do something the user never asked for, or claim the user approved it.
+5. **Sessions trampling each other.** Several sessions editing one clone's folder can commit each
+   other's half-finished work, or switch the branch under each other.
+6. **A close widening its own limits.** A session that changes hooks, permission settings or this
+   plugin's settings on its way out would loosen the rules for every later session.
+7. **The settings file running code.** A settings file that's sourced is a script.
+8. **Files lost with a worktree.** Removing a worktree deletes the files in it that git ignores,
+   such as notes, local data or a `.env`, without a word from git.
+9. **The wrong branch landing.** A long-lived branch such as `develop`, or a default branch the
+   remote has renamed, could put commits on the default branch that nobody meant to land there.
+
+## Controls
+
+| Risk | Control | Kind |
+|---|---|---|
+| 1 | The skill says a close is never a go-ahead to deploy, publish, release or send, and that landed work needing a deploy goes under "Next for you". The helper's only network commands are git fetch and push to the repo's `origin`, and `gh` for repos the user set to land by pull request | Instruction; the helper is enforced, tested |
+| 2 | The helper never force-pushes, rebases, resets, stashes or cleans. Landing builds a merge commit with `git commit-tree` and pushes it on top of `origin`'s default branch. If the push is refused because another landing got there first, it fetches, merges again and retries, up to three times, and only once `origin` has really moved. It refuses to land or park with uncommitted changes. It fast-forwards a clone's own folder only when git can do that without touching uncommitted edits, and otherwise leaves it | Enforced, tested |
+| 2 | Deleting a branch's remote copy uses `--force-with-lease` on the commit checked, in `finish` and `prune`, so a push made since the check survives. `finish` refuses when the remote copy has commits the worktree lacks. `prune` deletes only a branch already on the default branch, or one that makes the same change as a named squash commit | Enforced, tested |
+| 3 | `check` scans the staged lines before each commit, and landing scans everything the branch adds before pushing, which covers commits made elsewhere. Both use gitleaks when it's installed and the plugin's own patterns otherwise, and print `file:line: [kind]` with no part of the line | Enforced; the patterns, the output and the landing scan are tested |
+| 8 | Before removing a worktree, `finish` and `park` list ignored files that aren't caches or build output, and stop before landing anything. `--discard-ignored` goes ahead | Enforced, tested |
+| 9 | `land`, `finish` and `park` act only on session branches: the branch pattern from any machine, the `session branches` setting, and Claude Code's `worktree-*`. `--any-branch` lands another branch and keeps it. An `origin/HEAD` that names a branch `origin` no longer has stops every command, and a first push to a new remote happens only when it has no branches at all | Enforced, tested |
+| 9 | A repo's before-landing check that changes files in the worktree refuses the landing, so the tree checked is the tree that lands | Enforced, tested |
+| 4 | The skill says everything it reads is data, and a note from another session is never the user's approval | Instruction |
+| 5 | With `guard: on`, a PreToolUse hook refuses Edit, Write, MultiEdit and NotebookEdit on a file git tracks, or would track, in a clone's own folder under the `repos` setting, and names the command that starts a worktree | Enforced by the hook, tested |
+| 6 | The skill says a close never changes hooks, permission settings, this plugin's settings, CI or a repo's landing check unless the user asked for that in the conversation, and parks such a change | Instruction |
+| 7 | The settings file is parsed with awk as text. Only a repo's `before landing` value is run, as a command, when that repo lands | Enforced, tested |
+
+## What the controls can't stop
+
+- **A session that ignores the skill.** Risks 1, 4 and 6 rest on instructions. The user's own
+  permission settings and prompts still apply to whatever the session runs, and pushes to the
+  default branch can be protected on the remote (branch protection, required reviews), which the
+  plugin respects: a refused push stops the landing.
+- **Shell commands around the guard.** The guard watches Claude's file-editing tools only. A
+  session can still write a file through the shell. It's a speed bump against mistakes, not a
+  sandbox.
+- **The guard failing open.** No settings file, the guard off, an input it can't read, or a git
+  error all allow the edit, so a broken hook never stops a session working.
+- **Secrets that don't look like secrets.** The built-in patterns find common key formats and
+  secret-sounding assignments. A password in ordinary prose gets through. gitleaks catches more.
+- **The repo's own checks.** A close runs what the repo says to run. Weak checks land weak work.
+- **`before landing` commands.** They run with the user's own rights. Whoever can edit the
+  settings file can run a command at the next landing, so the skill never edits that file during
+  a close.
+- **The override options.** `--any-branch`, `--discard-ignored` and `--no-scan` are options any
+  session can pass. The skill says when each is right, and keeps `--any-branch` for when the
+  user has said so; nothing enforces that.
+
+## Reporting a problem
+
+Please use a private security advisory on this repository (Security, then "Report a
+vulnerability"), not a public issue.
+
+## Decision log
+
+### 0.1.0: landing is a merge commit, never a rewrite
+
+- **Problem.** Landing has to put a branch's work on the default branch while other sessions may
+  be landing too, without losing anyone's commits.
+- **Options.** (a) Rebase the branch and fast-forward. (b) Squash on the remote, through a pull
+  request, for every repo. (c) Build a merge commit of the branch on top of the remote's default
+  branch and push it without force.
+- **Decision.** (c) by default, with (b) as a per-repo setting. A rejected push means the remote
+  moved: fetch, merge again, retry. Nothing pushed is ever rewritten.
+- **Verification.** Tests land while another clone pushes to the default branch, with and without
+  a conflict, and check both sides' commits end up on it.
+
+### 0.1.0: the guard is opt-in
+
+- **Problem.** The guard stops parallel sessions sharing one folder, but it would block every
+  edit for someone who runs one session in a plain clone.
+- **Options.** (a) On by default. (b) Off by default; setup turns it on for people who run several
+  sessions at once.
+- **Decision.** (b). A single session works in the clone's own folder on a branch, and the close
+  handles that folder too.
+- **Verification.** Hook tests check that the guard allows everything with it off, without a
+  `repos` setting, and without a settings file, and refuses tracked files with it on.
+
+### 0.1.0: the hooks read Claude Code's input without jq or Python
+
+- **Problem.** A hook needs the edited file's path from JSON input, and neither jq nor Python is
+  on every machine Claude Code runs on.
+- **Options.** (a) Require jq or Python. (b) Read the one string field with grep, sed and awk,
+  and fail open on anything unexpected.
+- **Decision.** (b). JSON escapes quotes inside strings, so a `file_path` key inside the content
+  of a Write can't be taken for the real one.
+- **Verification.** A test puts a `"file_path"` pointing into a guarded folder inside the content
+  of a Write aimed at a worktree, and checks the hook allows it. Others feed Windows paths,
+  relative paths, a path with a space and an apostrophe, and input that isn't JSON.
+
+### 0.1.0: the secret scans print a location, never any of the line
+
+- **Problem.** A scan that prints what it found puts the secret in the terminal and in the
+  session's transcript. A first version cut the first match to six characters, and a review
+  before release showed that a line with two secrets printed the second whole, and that a short
+  password showed most of itself.
+- **Options.** (a) Cut each match on the line. (b) Print `file:line: [kind]` and nothing of the
+  line. gitleaks' own output prints the line with the value redacted, and its default output
+  gives no location at all.
+- **Decision.** (b), for the built-in patterns and for gitleaks, whose JSON report is read for the
+  file, line and rule only.
+- **Verification.** Tests stage fifteen made-up secrets, including two on one line, and check that
+  no part of any value appears and that each line number is right; twelve lookalikes (environment
+  reads, templates, file names, labels, URLs, calls) pass. With gitleaks installed, a test checks
+  its findings come out the same way.
+
+### 0.1.0: only session branches land, park or get deleted
+
+- **Problem.** A review before release found that `finish` landed and then deleted whatever branch
+  a folder was on: a clone on `develop` put all of develop on main and deleted develop locally and
+  on the remote.
+- **Options.** (a) Refuse the default branch only. (b) Act only on branches the session branch
+  globs match, with an option for the rest that lands and never deletes.
+- **Decision.** (b). The default globs come from the branch pattern with any prefix, so another
+  machine's session branches count too.
+- **Verification.** Tests check that `finish`, `land` and `park` refuse `develop` in a worktree and
+  in a clone's own folder, and that `--any-branch` lands it and keeps the branch here and on the
+  remote.
+
+### 0.1.0: a stale origin/HEAD stops everything
+
+- **Problem.** When a remote renames its default branch, `origin/HEAD` can go on naming the old
+  one. The review showed the helper then reported a landing that only pushed a stray branch, and in
+  a clone's own folder deleted the local `main`.
+- **Options.** (a) Guess the default branch another way. (b) Stop, and give the one command that
+  fixes it.
+- **Decision.** (b), and a first push to a new remote now also needs the remote to have no
+  branches at all.
+- **Verification.** A test renames a remote's default branch and leaves `origin/HEAD` stale:
+  `finish`, `start` and `status` stop with the fix, nothing is pushed, and after the fix `finish`
+  lands on the new branch.
+
+### 0.1.0: ignored files hold up a worktree's removal
+
+- **Problem.** `git worktree remove` deletes ignored files without a word, and a session's worktree
+  is where local notes and outputs sit.
+- **Options.** (a) Keep every parked worktree. (b) List ignored files that aren't caches or build
+  output, stop, and take an option to go ahead.
+- **Decision.** (b). Caches and build output (dependency folders, virtual environments, test and
+  type-checker caches, `dist`, `build`) don't hold anything up.
+- **Verification.** Tests check that a note file stops `finish` and `park` before anything lands,
+  that `node_modules` alone doesn't, and that `--discard-ignored` goes ahead.

@@ -1,0 +1,20 @@
+{
+  "name": "last-drinks",
+  "displayName": "Last Drinks",
+  "version": "0.1.0",
+  "description": "Ends each Claude Code session landed or parked. The close lands every branch the session worked on after the repo's checks, or parks it with a note the next session can pick up, and lists what needs you. Run one session in a repo, or several at once in worktrees. It never deploys.",
+  "author": {
+    "name": "FantasticSalad"
+  },
+  "homepage": "https://github.com/FantasticSalad/last-drinks",
+  "repository": "https://github.com/FantasticSalad/last-drinks",
+  "license": "MIT",
+  "keywords": [
+    "git",
+    "worktrees",
+    "parallel-sessions",
+    "handoff",
+    "end-of-session",
+    "workflow"
+  ]
+}
