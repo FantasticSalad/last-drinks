@@ -96,6 +96,25 @@ json_string() {
       printf "%s", out
     }'
 }
+# ideas_file: where a close's ideas and lessons go. The ideas setting, or ideas.md beside the
+# settings file. Point the setting at a Burn My Usage wishlist and its runs pick them up. A
+# relative setting is read from the settings folder, never from wherever the session is.
+ideas_file() {
+  local v
+  v=$(cfg ideas)
+  [ -n "$v" ] || { canon "$LD_HOME/ideas.md"; return; }
+  v=$(expand_home "$v")
+  case "$v" in /*|[A-Za-z]:[/\\]*) ;; *) v="$LD_HOME/$v" ;; esac
+  canon "$v"
+}
+# ideas_waiting: how many unticked ideas from closes the ideas file holds.
+ideas_waiting() {
+  local f n
+  f=$(ideas_file)
+  [ -f "$f" ] || { printf 0; return 0; }
+  n=$(grep -c -E '^- \[ \] .*from a close on [0-9]{4}-[0-9]{2}-[0-9]{2}\)$' "$f" 2>/dev/null)
+  printf '%s' "${n:-0}"
+}
 # inside <path> <folder>: true when path is the folder or below it.
 inside() {
   local p f

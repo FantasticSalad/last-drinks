@@ -1,13 +1,24 @@
 # Last Drinks
 
-A Claude Code plugin for ending sessions cleanly. Say "close the session" and Claude finishes
-what needs no decision from you, runs the repo's checks, and lands each branch the session worked
-on into the default branch. Anything that needs you is parked instead: pushed to its branch, with
-a note at the top that any later session can resume from. Then you get a short report, with what
-needs you first.
+I run more agent sessions at once than is probably sensible, on more than one machine. Left
+alone, they end a session the way I leave a kitchen. A branch nearly landed, a fix in a worktree
+nobody will open again, and the only explanation in a conversation I'm about to clear. Then next
+week's session makes the same mistake, because nobody wrote it down.
 
-It works for one session in a repo, and for several at once: each session gets its own branch and
-worktree, and every one of them ends landed or parked.
+Last Drinks is closing time for coding sessions. Say "close session" and it
+
+- lands the finished work after the repo's own checks, and parks the rest with a note at the top
+  of the branch, so the next session, or you next Thursday, can pick it up cold;
+- writes down what went wrong, in the repo's own instructions where the next session will read
+  it, and notes ideas for later in a list you can hand to another session (or straight to a
+  [Burn My Usage](https://github.com/FantasticSalad/burn-my-usage) run);
+- puts what needs you at the top of a short report, and leaves out everything that doesn't;
+- lets you walk away from a session that's grown too long to think straight. Close it, open a
+  fresh one, and nothing that mattered stays behind in the old conversation;
+- never deploys, never force-pushes, and never asks you a question on the way out, because you've
+  probably already left.
+
+Run one session or six. Each gets its own branch, and each one ends landed or parked.
 
 ## Install and try it
 
@@ -21,7 +32,7 @@ Start a new session afterwards, so the hooks load.
 Try it in a repo where pushing to the default branch is fine, such as a scratch repo with a remote.
 In a session there, ask Claude for a small change, then say:
 
-    close the session
+    close session
 
 Claude puts the change on a branch, commits it, and lands it. You'll see a line like
 `Landed laptop/2026-11-25-readme-typo on main as 4f2c1d9.`, then a report that starts
@@ -75,11 +86,31 @@ close then pushes only the branch, and the report says it's waiting for you.
    accounts or data), a check that stays red, a conflict that needs a call about what the code
    should do, a step that needs a deploy, or a change to the rules that bound sessions (hooks,
    permissions, this plugin's settings).
-4. **Report.** "Clean close." or "Needs you.", then what needs you, what landed, the calls Claude
-   made without you, and what's next for you.
+4. **Review.** What went wrong this session, and what it turned up. A lesson that one line of the
+   repo's instructions would prevent goes into them, with the work. Anything bigger goes in the
+   ideas file as one line, through the `idea` command, and the next session hears how many are
+   waiting when it starts.
+5. **Report.** "Clean close." or "Needs you.", then what needs you, what landed, the calls Claude
+   made without you, what it learned, and what's next for you.
 
-Say "quick close" to skip the review at the end, or "full close" to also double-check that
-everything landed and every decision is written down.
+Say "quick close" to skip the review, or "full close" to also double-check that everything landed
+and every decision is written down.
+
+## Better with the rest of the salad bar
+
+Each of these is optional, and Last Drinks works the same without them.
+
+- With [noticeboard](https://github.com/FantasticSalad/noticeboard) installed, a park posts its
+  handoff to the board, so a session on another machine, or in another tool that reads the board,
+  sees what's waiting for it when it starts.
+- With [whats-open](https://github.com/FantasticSalad/whats-open) installed, the close checks its
+  report for the repos the session touched, so a stray edit or an unpushed commit doesn't slip
+  past a "Clean close."
+- Point the `ideas` setting at a [Burn My Usage](https://github.com/FantasticSalad/burn-my-usage)
+  wishlist, and what a close learns becomes work for the next unattended run.
+- With [doxblock](https://github.com/FantasticSalad/doxblock) set up, a close checks what a branch
+  would add to a public repo before it lands or parks it. If your email or a private repo's name
+  turned up, the branch stays on your machine, unpushed, and the report says where to look.
 
 ## One session, or several
 
@@ -109,6 +140,7 @@ Claude runs these commands for you. They're in `skills/last-drinks/scripts/last-
 | `status [--no-fetch] [repo...]` | Open worktrees, unmerged session branches, and clone folders that are busy or off their default branch |
 | `prune <repo> <branch> [--same-as COMMIT]` | Deletes a leftover branch whose work is already on the default branch, or matches the named squash commit |
 | `check <worktree>` | Secret-shaped values in the staged changes, as `file:line: [kind]`. It prints no part of the line |
+| `idea '<text>' [--repo NAME]` | Adds one unticked line to the ideas file, after checking it holds nothing secret-shaped. Put `--` before text that starts with a dash |
 | `config` | The settings in use, and where each came from |
 
 `land`, `finish` and `park` take three more options, each for a case the close stops on:
@@ -155,6 +187,9 @@ After landing, add a line to ~/code/notes/log.md saying what landed.
   names end up in merge titles on your default branch, so set a prefix if you'd rather your host
   name didn't appear in a public repo's history.
 - **`guard`:** `on` for several sessions at once. Default `off`.
+- **`ideas`:** where a close's ideas go, one line each. Default `~/.last-drinks/ideas.md`, and a
+  relative path is read from that folder. Point it at a Burn My Usage `wishlist.md` to hand them
+  straight to its next run.
 - Per repo, **`land`** is `merge` (the default), `pr` (a squash-merged pull request) or `park`
   (the close never lands it). **`before landing`** is a command run in the worktree before anything
   is pushed; a failure stops the landing.
@@ -166,10 +201,12 @@ run, apart from each `before landing` command, which runs when that repo lands.
 
 ## Files it reads and writes
 
-- **Reads:** the settings file, your repos, and their remotes through git (and GitHub through
-  `gh` for pull-request repos).
-- **Writes:** commits, branches and worktrees in your repos, pushes to their remotes, and, if you
-  set a `handoffs` folder, one note file per parked branch. The hooks write nothing.
+- **Reads:** the settings file, the ideas file, your repos, and their remotes through git (and
+  GitHub through `gh` for pull-request repos).
+- **Writes:** commits, branches and worktrees in your repos, pushes to their remotes, one line per
+  idea in the ideas file, and, if you set a `handoffs` folder, one note file per parked branch.
+  With the noticeboard plugin installed, a park also posts a handoff to its board, through that
+  plugin. The hooks write nothing.
 
 ## Cost
 

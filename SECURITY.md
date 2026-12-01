@@ -26,6 +26,8 @@
 | Risk | Control | Kind |
 |---|---|---|
 | 1 | The skill says a close is never a go-ahead to deploy, publish, release or send, and that landed work needing a deploy goes under "Next for you". The helper's only network commands are git fetch and push to the repo's `origin`, and `gh` for repos the user set to land by pull request | Instruction; the helper is enforced, tested |
+| 1 | Outside the repo and its remote, a close writes only two things: ideas to the user's ideas file (`idea`), and, when the noticeboard plugin is set up, a short handoff post in the board folder the user chose (`noticeboard: off` stops it) | Instruction for the post; `idea` is enforced, tested |
+| 3, 4 | `idea` flattens its text to one line of at most 500 characters and refuses anything the secret scan matches, naming the kind only. The session-start hook tells the next session how many ideas are waiting and where, never their text, so a line planted in the file can't speak to the session | Enforced, tested |
 | 2 | The helper never force-pushes, rebases, resets, stashes or cleans. Landing builds a merge commit with `git commit-tree` and pushes it on top of `origin`'s default branch. If the push is refused because another landing got there first, it fetches, merges again and retries, up to three times, and only once `origin` has really moved. It refuses to land or park with uncommitted changes. It fast-forwards a clone's own folder only when git can do that without touching uncommitted edits, and otherwise leaves it | Enforced, tested |
 | 2 | Deleting a branch's remote copy uses `--force-with-lease` on the commit checked, in `finish` and `prune`, so a push made since the check survives. `finish` refuses when the remote copy has commits the worktree lacks. `prune` deletes only a branch already on the default branch, or one that makes the same change as a named squash commit | Enforced, tested |
 | 3 | `check` scans the staged lines before each commit, and landing scans everything the branch adds before pushing, which covers commits made elsewhere. Both use gitleaks when it's installed and the plugin's own patterns otherwise, and print `file:line: [kind]` with no part of the line | Enforced; the patterns, the output and the landing scan are tested |
@@ -36,6 +38,7 @@
 | 5 | With `guard: on`, a PreToolUse hook refuses Edit, Write, MultiEdit and NotebookEdit on a file git tracks, or would track, in a clone's own folder under the `repos` setting, and names the command that starts a worktree | Enforced by the hook, tested |
 | 6 | The skill says a close never changes hooks, permission settings, this plugin's settings, CI or a repo's landing check unless the user asked for that in the conversation, and parks such a change | Instruction |
 | 7 | The settings file is parsed with awk as text. Only a repo's `before landing` value is run, as a command, when that repo lands | Enforced, tested |
+| 1, 3 | With the doxblock plugin set up and the repo public by doxblock's check, a landing and a park run doxblock's scan of what the branch would add before anything is pushed. A finding, a scan that can't run, or a repo it can't place stops it with nothing pushed, and the skill says not to park, because a park pushes the branch. `--no-scan` doesn't skip it; `doxblock: off` in the settings does | Enforced, tested against a stand-in; the don't-park rule is an instruction |
 
 ## What the controls can't stop
 
@@ -64,6 +67,58 @@ Please use a private security advisory on this repository (Security, then "Repor
 vulnerability"), not a public issue.
 
 ## Decision log
+
+### 0.3.0: with doxblock, a finding keeps the branch local
+
+- **Problem.** A close that parks whatever can't land would push a branch carrying personal or
+  private material, and a push to a public repo publishes it. doxblock's own hook refuses that
+  push, but only after the close has merged locally or decided to park, and with a message the
+  close doesn't expect.
+- **Options.** (a) Leave it to doxblock's hook. (b) Park as usual and rely on the hook refusing
+  the park's push. (c) Run doxblock's scan before pushing anything, and on a finding stop with the
+  branch local and unpushed, listed under "Needs you".
+- **Decision.** (c), optional on both sides: it runs only when doxblock is set up, only for a
+  repo doxblock calls public, and `doxblock: off` turns it off. The places it prints, never the
+  matched text, go into the report. `--no-scan` stays the secret scan's switch alone, because a
+  doxblock finding isn't a false alarm the close can judge.
+- **Verification.** Tests against a stand-in for doxblock's script: a finding stops `finish` with
+  nothing on origin and the worktree kept, `--no-scan` doesn't skip it, `park` is stopped too, a
+  clean scan lands, a private repo isn't scanned, "can't tell" stops with nothing pushed, and
+  `doxblock: off` and a machine without doxblock land as before.
+
+### 0.2.0: a close writes down what it learned, and hands off on the noticeboard
+
+- **Problem.** Lessons and ideas from a session lived only in a conversation about to be cleared,
+  and a branch parked on one machine was invisible to a session starting on another, or in
+  another tool, until someone ran `status` there.
+- **Options.** (a) Put them in the report only. (b) Write lessons into the repo's own docs, which
+  the next session reads, ideas into a file outside the repo, and the handoff onto the
+  noticeboard when it's installed.
+- **Decision.** (b). Ideas are one line each, checked for secret-shaped values before they're
+  written, and appended to a file the user names (by default beside the settings file; a relative
+  path is read from that folder, never from wherever the session is). The noticeboard post is the
+  one thing a close sends outside the repo's remote, a file in the folder the user set up for
+  that, with nothing secret in it. It asks for a reply so the next session's start announces it,
+  and the closing session doesn't wait for one.
+- **Verification.** Tests write ideas by default and to a named file, keep a file's last line
+  whole when it has no final newline, read a relative path from the settings folder, flatten
+  multi-line text, accept text after `--`, and refuse a secret, naming the kind and none of the
+  value. Hook tests check the waiting count. An independent review before release found seven
+  faults in this part, each reproduced and now fixed.
+
+### 0.2.0: the secret scan reads each hunk by its own line counts
+
+- **Problem.** The same review found that an added line starting `++ ` reads `+++ ` in a diff, so
+  the scan took it for the next file's header. The line went unscanned, and a hit on the line
+  after it printed the secret as the file name, breaking the rule that no part of a value is
+  shown. `check`, the landing scan and `idea` all shared it.
+- **Options.** (a) Take `+++ ` as a header only right after a `--- ` line, though a removed line
+  `-- x` reads `--- x` too. (b) Count each hunk's lines from its `@@` header and read everything
+  inside it as content.
+- **Decision.** (b).
+- **Verification.** A test stages `++ deploy key <token>` between two plain lines and checks it's
+  reported as `plus.txt:2: [GitHub token]` with no part of the token anywhere in the output.
+  Another refuses an idea that starts `++ ` and holds a token.
 
 ### 0.1.0: landing is a merge commit, never a rewrite
 

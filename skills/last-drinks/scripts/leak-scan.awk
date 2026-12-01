@@ -59,16 +59,32 @@ function assigned(t,   low, start, m, ident, rest, q, j, c, val) {
   return 1
 }
 
+# Inside a hunk, every line is content until the hunk's own counts run out, so an added line
+# that starts "++ " (a "+++ " line) is scanned, never taken for the next file's header.
+(old_left > 0 || new_left > 0) {
+  c = substr($0, 1, 1)
+  if (c == "+") {
+    new_left--
+    text = substr($0, 2)
+    for (i = 1; i <= N; i++) if (match(text, re[i])) { print path ":" line ": [" label[i] "]"; line++; next }
+    if (assigned(text)) print path ":" line ": [assigned secret]"
+    line++
+    next
+  }
+  if (c == "-") { old_left--; next }
+  if (c == " ") { old_left--; new_left--; line++; next }
+  if (c == "\\") next                                 # "\ No newline at end of file"
+  old_left = 0; new_left = 0                          # not hunk content after all
+}
 /^\+\+\+ / { path = substr($0, 5); if (substr(path, 1, 2) == "b/") path = substr(path, 3); next }
 /^@@ / {
-  # @@ -a,b +c,d @@: the next added line is line c of the new file.
-  h = $0; sub(/^@@ -[0-9,]+ \+/, "", h); sub(/[^0-9].*$/, "", h)
-  line = h + 0
+  # @@ -a,b +c,d @@: b old lines and d new ones follow (1 when a count is left out), and the
+  # first of the new ones is line c of the new file.
+  h = $0; sub(/^@@ -/, "", h)
+  o = h; sub(/ .*$/, "", o)
+  w = h; sub(/^[^ ]* \+/, "", w); sub(/ .*$/, "", w)
+  old_left = (index(o, ",") ? substr(o, index(o, ",") + 1) : 1) + 0
+  new_left = (index(w, ",") ? substr(w, index(w, ",") + 1) : 1) + 0
+  line = (index(w, ",") ? substr(w, 1, index(w, ",") - 1) : w) + 0
   next
-}
-/^\+/ {
-  text = substr($0, 2)
-  for (i = 1; i <= N; i++) if (match(text, re[i])) { print path ":" line ": [" label[i] "]"; line++; next }
-  if (assigned(text)) print path ":" line ": [assigned secret]"
-  line++
 }

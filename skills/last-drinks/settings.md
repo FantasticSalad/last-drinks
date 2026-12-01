@@ -49,6 +49,9 @@ After landing, add a line to ~/code/notes/log.md saying what landed.
 | `skip` | Clones under `repos` that `status` leaves out, comma-separated | None |
 | `session branches` | Globs naming the branches last-drinks may land, park and delete, and that `status` lists. Claude Code's `worktree-*` always counts | The branch pattern with any prefix, date and slug, such as `*/2026-11-25-fix-login` |
 | `handoffs` | A folder where a park also writes its note as a file | None: the branch note is the handoff |
+| `ideas` | The file a close's ideas and lessons go to, one unticked line each. Point it at a Burn My Usage `wishlist.md`, and that plugin's next run picks them up as work. A relative path is read from this settings folder | `ideas.md` beside this settings file |
+| `noticeboard` | `off` stops a park posting its handoff to the noticeboard plugin's board | On, when the noticeboard plugin is installed and set up |
+| `doxblock` | `off` stops a landing or park running the doxblock plugin's scan first, for a repo doxblock calls public | On, when the doxblock plugin is set up |
 
 ## Repos
 
@@ -85,6 +88,22 @@ moot. Then show the whole file and write it only after the user says yes.
    is enough]
 7. **Anything you always want done at the end of a session?** Your own close steps, in plain
    words. [none]
+8. **Where should the ideas a close turns up go?** A file of your own, or, if you use Burn My
+   Usage, its `wishlist.md`, so its next run works through them. [`ideas.md` beside this file]
+
+## Working with the other plugins
+
+Each is optional, and the close works the same without them.
+
+- **noticeboard:** a park posts its handoff to the board, so a session on another machine, or in
+  another tool that reads the board, sees what's waiting when it starts.
+- **whats-open:** the check at the start of a close also runs its report, so a stray edit or an
+  unpushed commit in a repo the session touched doesn't slip through.
+- **Burn My Usage:** with `ideas` pointed at its wishlist, what a close learns becomes work for the
+  next unattended run.
+- **doxblock:** before a landing or a park pushes anything to a repo doxblock calls public, the
+  helper runs doxblock's scan of what the branch adds. A finding stops it, and the branch stays
+  local and unpushed, listed under "Needs you".
 
 Each machine has its own file. Setup changes no Claude Code settings, and nothing outside the
 settings folder.

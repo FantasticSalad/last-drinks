@@ -11,6 +11,7 @@
 #   status [--no-fetch] [repo...]                open worktrees and unmerged session branches
 #   prune  <repo> <branch> [--same-as COMMIT]    delete a leftover branch whose work is on the default
 #   check  <worktree>                            look for secret-shaped values in the staged changes
+#   idea   "<text>" [--repo NAME]                 note an idea or lesson for later, in the ideas file
 #   config                                       the settings in use, and where each came from
 #
 # <repo> is a path to a clone, or a folder name under the repos setting. <worktree> is the
@@ -342,13 +343,46 @@ scan_changes() {
 # another machine or in a cloud session that no check ever saw.
 scan_landing() {  # [all]: everything HEAD holds, for a first push
   local out rc
-  if [ "$NOSCAN" = 1 ]; then say "Secret scan of what lands: skipped (--no-scan)."; return 0; fi
-  out=$(scan_changes "$WT" "${1:-origin/$DEF}"); rc=$?
+  if [ "$NOSCAN" = 1 ]; then
+    say "Secret scan of what lands: skipped (--no-scan)."
+  else
+    out=$(scan_changes "$WT" "${1:-origin/$DEF}"); rc=$?
+    case "$rc" in
+      0) ;;
+      1) printf '%s\n' "$out" | sed 's/^/  /' >&2
+         die "what $BRANCH adds to $DEF has secret-shaped values (above), so nothing was pushed. Look at each: a real secret has to come out of the branch's history, which is the user's call. If none is real (test fixtures, examples), land again with --no-scan" ;;
+      *) die "the secret scan of what $BRANCH adds couldn't run, so nothing was pushed. Run it with: $SELF check, or land again with --no-scan once you've looked at the changes yourself" ;;
+    esac
+  fi
+  scan_public land "${1:-origin/$DEF}"
+}
+
+# With the doxblock plugin set up (its hook copy in the doxblock folder) and the doxblock setting
+# not off, a repo doxblock calls public gets doxblock's scan of what the branch would add, before
+# anything is pushed. A finding stops the landing or the park, and the branch stays local and
+# unpushed: parking would push it, and a push to a public repo publishes it. --no-scan doesn't
+# skip this; it's for the secret scan's false alarms.
+doxblock_script() { printf '%s/bin/doxblock.sh' "${DOXBLOCK_HOME:-$HOME/.doxblock}"; }
+scan_public() {  # <land|park> <base, or all>
+  local dx url out rc range
+  dx=$(doxblock_script)
+  [ -f "$dx" ] || return 0
+  [ "$(lower "$(cfg doxblock)")" != off ] || return 0
+  url=$(git -C "$WT" remote get-url origin 2>/dev/null) || return 0
+  bash "$dx" is-public "$url" >/dev/null 2>&1; rc=$?
   case "$rc" in
-    0) return 0 ;;
-    1) printf '%s\n' "$out" | sed 's/^/  /' >&2
-       die "what $BRANCH adds to $DEF has secret-shaped values (above), so nothing was pushed. Look at each: a real secret has to come out of the branch's history, which is the user's call. If none is real (test fixtures, examples), land again with --no-scan" ;;
-    *) die "the secret scan of what $BRANCH adds couldn't run, so nothing was pushed. Run it with: $SELF check, or land again with --no-scan once you've looked at the changes yourself" ;;
+    0) ;;
+    1) return 0 ;;
+    *) die "doxblock couldn't tell whether origin is public, so nothing was pushed and $BRANCH stays local and unpushed. Run: bash \"$(canon "$dx")\" is-public \"$url\" to see why" ;;
+  esac
+  range="$2..HEAD"; [ "$2" != all ] || range=HEAD
+  out=$(bash "$dx" scan "$WT" "$range" 2>&1); rc=$?
+  case "$rc" in
+    0) say "doxblock: what $BRANCH adds is clear for a public repo." ;;
+    1) printf '%s\n' "$out" | grep '^  ' | sed 's/^/  /' >&2
+       die "doxblock found personal or private material in what $BRANCH would $1 to a public repo (above, by place), so nothing was pushed. $BRANCH stays local and unpushed: don't park it, because a park pushes the branch. Fixing it means rewriting those commits, which is the user's call" ;;
+    *) printf '%s\n' "$out" | sed 's/^/  /' >&2
+       die "doxblock's scan couldn't run (above), so nothing was pushed and $BRANCH stays local and unpushed" ;;
   esac
 }
 
@@ -815,6 +849,14 @@ cmd_park() {
   [ "$KIND" != worktree ] || keep_ignored_or_die
   fetch "$REPO"
   remote_ahead_or_die
+  # What the push would add: beyond the branch's own copy on origin, else beyond the default branch.
+  if git -C "$WT" rev-parse -q --verify "refs/remotes/origin/$BRANCH" >/dev/null; then
+    scan_public park "origin/$BRANCH"
+  elif git -C "$WT" rev-parse -q --verify "refs/remotes/origin/$DEF" >/dev/null; then
+    scan_public park "origin/$DEF"
+  else
+    scan_public park all
+  fi
   git -C "$WT" push -q -u origin "$BRANCH" || die "couldn't push $BRANCH; nothing removed"
   say "Parked $BRANCH at $(git -C "$WT" rev-parse --short HEAD), pushed to origin."
   say "Its last commit message, which is what the next session reads:"
@@ -1012,10 +1054,46 @@ cmd_check() {
   esac
 }
 
+# Record one idea or lesson from a close as an unticked line in the ideas file, so a later
+# session, or a Burn My Usage run whose wishlist that file is, can pick it up. One line each,
+# checked for secret-shaped values first, because the file usually lives outside any repo.
+cmd_idea() {
+  local repo="" text="" f day hit
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --repo) { [ $# -ge 2 ] && [ -n "$2" ]; } || bad "--repo needs a name"; repo="$2"; shift 2 ;;
+      --) shift; { [ $# -eq 1 ] && [ -z "$text" ]; } || bad "idea: after --, pass the text as one quoted argument"
+          text="$1"; shift ;;
+      -*) bad "idea: unknown option $1 (to start the text with a dash, put -- before it)" ;;
+      *) [ -z "$text" ] || bad "idea: pass the text as one quoted argument"; text="$1"; shift ;;
+    esac
+  done
+  [ -n "$text" ] || bad "usage: $SELF idea \"<what to change, and why>\" [--repo NAME]"
+  text=$(printf '%s' "$text" | tr '\r\n\t' '   ' | sed 's/  */ /g; s/^ //; s/ $//')
+  [ -n "$text" ] || bad "the idea is empty"
+  [ "${#text}" -le 500 ] || bad "keep an idea to one line of 500 characters or fewer"
+  case "$repo" in *[!A-Za-z0-9._-]*) bad "--repo takes a folder name: letters, digits, dots, dashes and underscores" ;; esac
+  hit=$(printf '+++ b/idea\n@@ -0,0 +1 @@\n+%s\n' "$text" | awk -f "$SCRIPTS/leak-scan.awk")
+  [ -z "$hit" ] || die "that idea looks like it holds a secret (${hit##*: }), so it wasn't written. Describe the problem without the value"
+  f=$(ideas_file)
+  mkdir -p "$(dirname "$f")" || die "can't create $(show "$(dirname "$f")")"
+  if [ ! -f "$f" ]; then
+    printf '# Ideas from closes\n\nEach line is something a close found worth changing. Tick it, delete it, or hand it to a session.\n\n' > "$f" \
+      || die "can't create $(show "$f")"
+  fi
+  day=$(today)
+  # A file someone else keeps (a wishlist) may not end in a newline; don't glue onto its last line.
+  if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then
+    printf '\n' >> "$f" || die "can't write to $(show "$f")"
+  fi
+  printf -- '- [ ] %s (%sfrom a close on %s)\n' "$text" "${repo:+$repo, }" "$day" >> "$f" || die "can't write to $(show "$f")"
+  say "Noted in $(show "$f"): $(ideas_waiting) idea(s) from closes now waiting there."
+}
+
 cmd_config() {
   local k v src
   say "Settings file: $(show "$LD_CONFIG") ($([ -f "$LD_CONFIG" ] && printf 'present' || printf 'not there yet: the defaults below apply'))"
-  for k in repos worktrees prefix branch tz label guard skip "session branches" handoffs; do
+  for k in repos worktrees prefix branch tz label guard skip "session branches" handoffs ideas noticeboard doxblock; do
     v=$(cfg "$k"); src="settings file"
     if [ -z "$v" ]; then
       src="default"
@@ -1026,6 +1104,9 @@ cmd_config() {
         tz) v="the system's" ;;
         guard) v="off" ;;
         "session branches") v=$(session_globs) ;;
+        ideas) v=$(ideas_file) ;;
+        noticeboard) v="on, when the noticeboard plugin is set up" ;;
+        doxblock) v="on, when the doxblock plugin is set up ($(canon "$(doxblock_script)") $([ -f "$(doxblock_script)" ] && printf 'found' || printf 'not found'))" ;;
         *) v="(none)" ;;
       esac
     fi
@@ -1046,6 +1127,7 @@ case "$cmd" in
   status) cmd_status "$@" ;;
   prune)  cmd_prune "$@" ;;
   check)  cmd_check "$@" ;;
+  idea)   cmd_idea "$@" ;;
   config) cmd_config "$@" ;;
   help|-h|--help) awk 'NR > 1 && /^set -u/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0" ;;
   *) bad "unknown command '$cmd' (try: $SELF help)" ;;

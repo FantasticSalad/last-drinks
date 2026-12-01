@@ -21,6 +21,7 @@ trap 'cd / && rm -rf "$BOX"' EXIT
 printf '[user]\n\tname = Test\n\temail = test@example.invalid\n[commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n[init]\n\tdefaultBranch = main\n' > "$BOX/gitconfig"
 export GIT_CONFIG_GLOBAL="$BOX/gitconfig" GIT_CONFIG_NOSYSTEM=1
 export LAST_DRINKS_HOME="$BOX/home" LAST_DRINKS_GITLEAKS=off
+export DOXBLOCK_HOME="$BOX/no-doxblock"   # a real doxblock set up on this machine stays out of it
 mkdir -p "$BOX/home" "$BOX/remote" "$BOX/seed" "$BOX/code" "$BOX/other" "$BOX/bin"
 BIN="$BOX/bin"
 if [ "$IS_WIN" = 1 ]; then BIN=$(cygpath -u "$BOX/bin"); fi
@@ -473,6 +474,42 @@ mkdir -p "$BOX/home3"
 printf '%s\n' '## Settings' "- repos: $BOX/code" '- skip: demo, old' '- prefix: b' '- tz: UTC0' > "$BOX/home3/config.md"
 out=$(env LAST_DRINKS_HOME="$BOX/home3" bash "$S" status --no-fetch 2>&1)
 check "skip leaves repos out of status" bash -c '! grep -q "^demo " <<<"$1" && ! grep -q "^old " <<<"$1"' _ "$out"
+# --- ideas and lessons from a close
+out=$(run idea "Cache the dependency install in CI; it took four minutes every run" --repo demo 2>&1); rc=$?
+IDEAS="$BOX/home/ideas.md"
+check "idea writes to ideas.md beside the settings file by default" is "$rc$(test -f "$IDEAS" && echo y)" 0y
+check "...under a heading, made once" is "$(grep -c '^# Ideas from closes' "$IDEAS")" 1
+check "...as an unticked line naming the repo and the date" grep -qxF -e "- [ ] Cache the dependency install in CI; it took four minutes every run (demo, from a close on $DAY)" "$IDEAS"
+check "...and says how many are waiting" has "1 idea(s) from closes now waiting"
+out=$(run idea $'two\nlines\tand  spaces' 2>&1)
+check "a multi-line idea becomes one line, without a repo" grep -qxF -e "- [ ] two lines and spaces (from a close on $DAY)" "$IDEAS"
+out=$(run idea "rotate the key $(printf 'AK')IAQQQQQQQQQQQQQQQQ in staging" 2>&1); rc=$?
+check "an idea holding a secret-shaped value isn't written" is "$rc$(grep -c QQQQ "$IDEAS")" 10
+check "...and the message names the kind, not the value" bash -c 'grep -q "AWS key" <<<"$1" && ! grep -q QQQQ <<<"$1"' _ "$out"
+out=$(run idea "++ the deploy token is ghp_$(printf 'Q%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)" 2>&1); rc=$?
+check "an idea starting with ++ is still scanned, and refused" is "$rc$(grep -c QQQQ "$IDEAS")" 10
+out=$(run idea -- "--repo flag is unclear in the docs" 2>&1); rc=$?
+check "text starting with a dash goes after --" is "$rc$(grep -c -e '- \[ \] --repo flag is unclear in the docs (from a close' "$IDEAS")" 01
+out=$(run idea "fine" --repo 'bad/name' 2>&1); rc=$?
+check "a --repo that isn't a folder name is a bad command (exit 2)" is "$rc" 2
+out=$(run idea 2>&1); rc=$?
+check "no text is a bad command (exit 2)" is "$rc" 2
+mkdir -p "$BOX/home4b"
+printf '%s\n' '## Settings' "- ideas: $BOX/burn/wishlist.md" > "$BOX/home4b/config.md"
+mkdir -p "$BOX/burn"; printf '# Wishlist\n\n- [ ] my own item\n' > "$BOX/burn/wishlist.md"
+out=$(env LAST_DRINKS_HOME="$BOX/home4b" bash "$S" idea "Add a retry to the flaky upload test" --repo web 2>&1); rc=$?
+check "the ideas setting sends ideas to another file, such as a wishlist" is "$rc$(grep -c 'Add a retry to the flaky upload test (web, from a close on' "$BOX/burn/wishlist.md")" 01
+check "...leaving what's there alone, with no heading added" is "$(head -n 1 "$BOX/burn/wishlist.md")|$(grep -c 'my own item' "$BOX/burn/wishlist.md")" "# Wishlist|1"
+out=$(env LAST_DRINKS_HOME="$BOX/home4b" bash "$S" config 2>&1)
+check "config shows where ideas go" has "ideas: .*wishlist.md (settings file)"
+printf '# Wishlist\n\n- [ ] no newline at the end' > "$BOX/burn/wishlist.md"
+out=$(env LAST_DRINKS_HOME="$BOX/home4b" bash "$S" idea "Second idea" 2>&1); rc=$?
+check "a file with no newline at the end keeps its last line whole" is "$rc$(grep -cxF -e '- [ ] no newline at the end' "$BOX/burn/wishlist.md")$(grep -c '^- \[ \] Second idea (from a close on' "$BOX/burn/wishlist.md")" 011
+mkdir -p "$BOX/home4c" "$BOX/cwd4c"
+printf '%s\n' '## Settings' '- ideas: notes/ideas.md' > "$BOX/home4c/config.md"
+out=$(cd "$BOX/cwd4c" && env LAST_DRINKS_HOME="$BOX/home4c" bash "$S" idea "Relative path idea" 2>&1); rc=$?
+check "a relative ideas path is read from the settings folder, not the current one" is "$rc$(test -f "$BOX/home4c/notes/ideas.md" && echo y)$(test -e "$BOX/cwd4c/notes" || echo n)" 0yn
+
 out=$(run config 2>&1); rc=$?
 check "config shows the settings file and each setting's source" bash -c 'grep -q "Settings file:" <<<"$1" && grep -q "prefix: b (settings file)" <<<"$1" && grep -q "guard: off (default)" <<<"$1"' _ "$out"
 check "...and a sample branch name" has "named like: b/$DAY-example"
@@ -624,6 +661,57 @@ git init -q -b main "$BOX/code/fresh2"
 printf 'l\n' > "$BOX/code/fresh2/l.txt"; git -C "$BOX/code/fresh2" add l.txt; git -C "$BOX/code/fresh2" commit -q -m local
 out=$(run start fresh2 next 2>&1); rc=$?
 check "start in a repo with local commits and no origin branches from its main" is "$rc$(test -f "$WTS/b-$DAY-next/fresh2/l.txt" && echo y)" 0y
+
+# --- the doxblock pairing, against a stand-in for doxblock's script. Files in the sandbox set its
+# answers: dx-public is is-public's exit code (0 public, 1 not, 2 can't tell), dx-scan is scan's.
+DXH="$BOX/dxhome"
+mkdir -p "$DXH/bin"
+printf '%s\n' '#!/usr/bin/env bash' "box=\"$BOX\"" 'printf "%s\n" "$*" >> "$box/dx-log"' \
+  'case "$1" in' '  is-public) exit "$(cat "$box/dx-public")" ;;' \
+  '  scan) [ "$(cat "$box/dx-scan")" = 1 ] && echo "  abc1234 notes.txt:2: private repo name"; exit "$(cat "$box/dx-scan")" ;;' \
+  'esac' 'exit 2' > "$DXH/bin/doxblock.sh"
+dx_run() { DOXBLOCK_HOME="$DXH" bash "$S" "$@"; }
+dx_set() { echo "$1" > "$BOX/dx-public"; echo "$2" > "$BOX/dx-scan"; : > "$BOX/dx-log"; }
+make_repo dox main
+dx_branch() {  # <slug>: a started branch with one commit; sets DW
+  out=$(run start dox "$1" 2>&1); DW="$WTS/b-$DAY-$1/dox"
+  commit_in "$DW" notes.txt "$1" "work on $1"
+}
+dx_set 0 1; dx_branch dxa
+out=$(dx_run finish "$DW" 2>&1); rc=$?
+check "doxblock: a finding stops finish" is "$rc" 1
+check "...saying so, by place" has "notes.txt:2: private repo name"
+check "...and that the branch stays local" has "stays local and unpushed"
+check "...with nothing pushed" not on_origin dox "b/$DAY-dxa"
+check "...main untouched on origin" is "$(subject_of dox main)" init
+check "...and the worktree still there" test -d "$DW"
+check "...having scanned what the branch adds" grep -q "^scan .* origin/main..HEAD" "$BOX/dx-log"
+out=$(dx_run finish "$DW" --no-scan 2>&1); rc=$?
+check "...and --no-scan doesn't skip it" is "$rc$(on_origin dox "b/$DAY-dxa" || echo n)" 1n
+out=$(dx_run park "$DW" 2>&1); rc=$?
+check "a finding stops park too" is "$rc$(on_origin dox "b/$DAY-dxa" || echo n)" 1n
+check "...saying not to park it" has "don't park it"
+dx_set 0 0
+out=$(dx_run finish "$DW" 2>&1); rc=$?
+check "a clean scan lands" is "$rc$(test -e "$DW" || echo gone)" 0gone
+check "...and says so" has "clear for a public repo"
+dx_set 1 1; dx_branch dxb
+out=$(dx_run finish "$DW" 2>&1); rc=$?
+check "a repo doxblock calls private isn't scanned" is "$rc" 0
+check "...not even asked" not grep -q "^scan" "$BOX/dx-log"
+dx_set 2 0; dx_branch dxc
+out=$(dx_run finish "$DW" 2>&1); rc=$?
+check "when doxblock can't tell, nothing is pushed" is "$rc$(on_origin dox "b/$DAY-dxc" || echo n)" 1n
+check "...and it says so" has "couldn't tell whether origin is public"
+dx_set 0 1
+mkdir -p "$BOX/home-dxoff"
+awk '{ print } /^## Settings/ { print "- doxblock: off" }' "$BOX/home/config.md" > "$BOX/home-dxoff/config.md"
+out=$(LAST_DRINKS_HOME="$BOX/home-dxoff" dx_run finish "$DW" 2>&1); rc=$?
+check "doxblock: off skips the scan" is "$rc" 0
+check "...entirely" not grep -q "^is-public" "$BOX/dx-log"
+dx_branch dxd
+out=$(run finish "$DW" 2>&1); rc=$?
+check "without doxblock set up, a landing is as before" is "$rc" 0
 
 printf '\n%d of %d passed\n' "$((n - fails))" "$n"
 [ "$fails" = 0 ]

@@ -118,6 +118,13 @@ else
 fi
 got=$(printf '' | bash "$START" 2>&1); rc=$?
 if [ "$rc" = 0 ]; then pass "it always exits 0"; else fail "it always exits 0"; fi
+printf '# Ideas from closes\n\n- [ ] one (app, from a close on 2026-01-02)\n- [x] done (from a close on 2026-01-02)\n- [ ] two (from a close on 2026-01-03)\n- [ ] my own note\n' > "$BOX/home/ideas.md"
+on_config off
+start_says "with ideas waiting, start-up says how many unticked ones closes left" "$BOX/elsewhere/other" "2 idea(s) from earlier closes are waiting"
+start_says "...alongside a worktree's branch" "$BOX/code/.worktrees/s-feat/app" "2 idea(s) from earlier closes"
+rm "$BOX/home/ideas.md"
+start_says "with none waiting, it says nothing about ideas" "$BOX/elsewhere/other" ""
+on_config on
 
 printf '\n%d of %d passed\n' "$((n - fails))" "$n"
 [ "$fails" = 0 ]

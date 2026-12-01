@@ -101,6 +101,14 @@ case "$out" in *"$API"*|*"$QUOTED"*|*hunter*) leaked=y ;; *) leaked="" ;; esac
 desc="...and shows neither"; ok_if [ -z "$leaked" ]
 git -C "$R" commit -q -m "two" 2>/dev/null
 
+# An added line that starts "++ " reads "+++ " in the diff, like a file header. It's content.
+printf '%s\n' 'intro' "++ deploy key $GH" 'after' > "$R/plus.txt"; git -C "$R" add plus.txt
+out=$(bash "$S" check "$R" 2>&1); rc=$?
+desc="a line starting with ++ is scanned, not taken for a file header"; ok_if grep -q '^plus.txt:2: \[GitHub token\]' <<<"$out"
+case "$out" in *"$GH"*) leaked=y ;; *) leaked="" ;; esac
+desc="...and no part of it shows, as a file name or otherwise"; ok_if [ "$rc$leaked" = 1 ]
+git -C "$R" commit -q -m "plus" 2>/dev/null
+
 printf 'more\n' >> "$R/base.txt"; git -C "$R" add base.txt
 out=$(bash "$S" check "$R" 2>&1); rc=$?
 desc="only staged lines count, not what's already committed"; ok_if [ "$rc" = 0 ]
