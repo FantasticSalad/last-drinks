@@ -119,10 +119,21 @@ How many steps are left is not a reason to park. For each repo this session chan
    `finish` merges origin's default branch in, runs the repo's before-landing check if it has
    one, scans what the branch adds for secrets, pushes a merge commit to the default branch, and
    removes the worktree and the branch. If everything is committed already, run only `finish`.
-   - **`check` stopped it.** It prints `file:line: [kind]` and nothing of the line. Its patterns
-     also catch test fixtures and examples, so open each line and look. A real secret: unstage the
-     file, take the value out, and name it under "Needs you" if it was ever committed or pushed
-     before. None real: carry on from `git commit`.
+   - **`check` stopped it.** It prints `file:line: [kind]` and nothing of the line. **Don't open or
+     print a file it names,** whole or in part, or its diff: that copies the value into this
+     conversation, and a private key carries on below the line named. The patterns also catch test
+     fixtures and examples, so go by what you know:
+     - *This session made the value up and wrote that line:* it isn't a secret. To be sure the
+       line named is yours, `grep -nF -- '<your value>' "<file>" | cut -d: -f1` prints only the
+       line numbers your value is on. When that covers every line named, carry on from
+       `git commit`.
+     - *Anything else, or you can't tell:* it counts as real until the user has looked. Unstage
+       the file and commit the rest. `finish`, `land` and `park` will then refuse, because the
+       file is uncommitted. Don't commit, delete, move or stash it to get past that. Leave the
+       worktree and branch in place, unpushed, and list under "Needs you" the file, line and kind,
+       with the worktree's path. If Claude Code made the worktree, tell them to keep it on exit.
+       `git log --oneline -- "<file>"` shows whether the file was ever committed (not `-p`, `-S`
+       or `git blame`, which print its lines). If it was, say the value may need replacing.
    - **A conflict:** `finish` stops and lists the files. Resolve them in the worktree (where both
      sides added rows or list items, keep both), then `git -C "<worktree>" add <files>`,
      `git -C "<worktree>" commit --no-edit`, and run `finish` again. A conflict that needs a call
@@ -138,19 +149,25 @@ How many steps are left is not a reason to park. For each repo this session chan
      the session branches don't match. Leave it, and list it under "Needs you". Pass
      `--any-branch` only when the user said in this conversation to land or park that branch.
    - **Ignored files in the worktree:** `finish` and `park` list files git ignores that aren't
-     caches or build output, and stop before landing anything. Look at each. Output this session
-     made and doesn't need: run again with `--discard-ignored`. Anything the user made, or might
+     caches or build output, and stop before landing anything. Go by each one's name and what you
+     know made it, and don't open any that could hold secrets. Output this session made and
+     doesn't need: run again with `--discard-ignored`. Anything the user made, or might
      want (notes, data, a `.env`): leave the worktree in place and list it under "Needs you",
      with the files.
-   - **The landing scan stopped it:** open each `file:line` it names. Test fixtures or examples:
-     run again with `--no-scan`. A real secret: don't land and don't park, because both push it.
-     It's in the branch's history, and taking it out is the user's call: list it under "Needs
-     you", naming the file and line, never the value.
+   - **The scan before the push stopped it** (`finish`, `land` and `park` all run it): don't open
+     the files it names or show the commits it names (`git show`, `git log -p`), for the same
+     reason. Run again with `--no-scan` only if this session made up every value it names, or the
+     user said in this conversation that they aren't real. Anything else counts as a real secret:
+     don't land and don't park, because both push it. It's in the branch's history, and taking it
+     out is the user's call. Leave the branch and worktree in place, and list it under "Needs you",
+     naming the file and line, never the value. If the place names a commit, give that too: the
+     line is the file's as of that commit, so the file may look clean now while the push would
+     still carry the value. If the branch is on origin already, say the value may need replacing.
    - **doxblock stopped it** (the doxblock plugin is set up and the repo is public): it lists
-     findings by place (commit, file, line, kind). Don't park: a park pushes the branch, which
-     publishes it. Leave the branch and worktree as they are, local and unpushed, and list each
-     finding under "Needs you" by place, never the text, with the worktree's path. Rewriting the
-     commits is the user's call. If doxblock couldn't run or couldn't tell whether the repo is
+     findings by place (commit, file, line, kind). Don't open them, and don't park: a park pushes
+     the branch, which publishes it. Leave the branch and worktree as they are, local and
+     unpushed, and list each finding under "Needs you" by place, never the text, with the
+     worktree's path. Rewriting the commits is the user's call. If doxblock couldn't run or couldn't tell whether the repo is
      public, do the same and say so.
    - **The before-landing check changed files:** look at the changes. If they belong in the work,
      commit them through `check` and run `finish` again. If not, it's a blocker.

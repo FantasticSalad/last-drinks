@@ -7,7 +7,7 @@
 #   land   <worktree> [-m SUMMARY] [--any-branch] [--no-scan]   merge the branch into the default branch, push
 #   finish <worktree> [-m SUMMARY] [--any-branch] [--no-scan] [--discard-ignored]
 #                                                land, then remove the worktree and the branch
-#   park   <worktree> [--any-branch] [--discard-ignored]        push the branch, put the worktree away
+#   park   <worktree> [--any-branch] [--no-scan] [--discard-ignored]   push the branch, put the worktree away
 #   status [--no-fetch] [repo...]                open worktrees and unmerged session branches
 #   prune  <repo> <branch> [--same-as COMMIT]    delete a leftover branch whose work is on the default
 #   check  <worktree>                            look for secret-shaped values in the staged changes
@@ -191,7 +191,7 @@ clean_or_die() {
   dirty=$(git -C "$WT" status --porcelain)
   if [ -n "$dirty" ]; then
     printf '%s\n' "$dirty" | sed 's/^/  /' >&2
-    die "$(show "$WT") has uncommitted changes (above). Commit them by path, or remove them, then run this again"
+    die "$(show "$WT") has uncommitted changes (above). If the secret check named one of these files, don't commit, delete, move or stash it to get past this: leave the worktree as it is, unpushed, and tell the user. Otherwise commit them by path, or remove them, then run this again"
   fi
 }
 
@@ -299,27 +299,44 @@ land_gates() {
 }
 
 # Secret-shaped values: gitleaks when it's installed, the built-in patterns otherwise. Prints
-# "file:line: [kind]" for each, never any of the line itself. 0 clean, 1 found some, 2 couldn't run.
+# "file:line: [kind]" for each, never any of the line itself, and from gitleaks " in commit <sha>"
+# for a commit that isn't pushed yet. 0 clean, 1 found some, 2 couldn't run.
 #   scan_changes <worktree> staged       the staged lines
-#   scan_changes <worktree> all          everything HEAD holds (a first push, with no base)
-#   scan_changes <worktree> <base>       what <base>..HEAD adds
+#   scan_changes <worktree> all          everything HEAD holds (a first push, with nothing on origin)
+#   scan_changes <worktree> <ref>...     what HEAD adds beyond every one of these refs
 scan_changes() {
-  local wt="$1" what="$2" diff out rc report opts
+  local wt="$1" out more rc report opts ref base empty first; shift
   if [ "$(lower "${LAST_DRINKS_GITLEAKS:-auto}")" != off ] && command -v gitleaks >/dev/null 2>&1; then
     report=$(mktemp "${TMPDIR:-/tmp}/last-drinks-scan.XXXXXX") || return 2
-    if [ "$what" = staged ]; then
+    if [ "$1" = staged ]; then
       (cd "$wt" && gitleaks git --staged --redact --no-banner --exit-code 9 --report-format json --report-path "$(canon "$report")" >/dev/null 2>&1); rc=$?
     else
-      opts="$what..HEAD"; [ "$what" != all ] || opts=HEAD
+      opts="HEAD --not $*"; [ "$1" != all ] || opts=HEAD
       (cd "$wt" && gitleaks git --log-opts="$opts" --redact --no-banner --exit-code 9 --report-format json --report-path "$(canon "$report")" >/dev/null 2>&1); rc=$?
     fi
     if [ "$rc" = 0 ] || [ "$rc" = 9 ]; then
-      # The report holds each finding's File, StartLine and RuleID; Match and Secret are redacted,
-      # and none of it but those three fields is printed.
+      # The report holds each finding's File, StartLine, RuleID and Commit (empty for staged lines);
+      # Match and Secret are redacted, and none of it but those four fields is printed. Their order
+      # has changed between gitleaks versions, so a finding is printed when the next one starts, or
+      # at the end. One that lacks a field is still listed: a session decides by the places named,
+      # so none may go missing. The commit matters because the line is the file's as of that
+      # commit: a later one may have taken the value out, and the push still carries it.
       out=$(awk -F'"' '
-        /"StartLine":/ { line = $0; gsub(/[^0-9]/, "", line) }
-        /"File":/      { file = $4 }
-        /"RuleID":/    { print file ":" line ": [" $4 "]" }' "$report")
+        function finding() {
+          if (file == "" && line == "" && rule == "") return
+          if (file == "") file = "(file not given)"
+          if (line == "") line = "?"
+          if (rule == "") rule = "secret"
+          if (commit != "") commit = " in commit " substr(commit, 1, 7)
+          print file ":" line ": [" rule "]" commit
+          file = ""; line = ""; rule = ""; commit = ""
+        }
+        /^[ \t]*[{]/          { finding() }
+        /^[ \t]*"StartLine":/ { line = $0; gsub(/[^0-9]/, "", line) }
+        /^[ \t]*"File":/      { file = $4 }
+        /^[ \t]*"RuleID":/    { rule = $4 }
+        /^[ \t]*"Commit":/    { commit = $4 }
+        END                   { finding() }' "$report")
       rm -f "$report"
       [ "$rc" = 0 ] && return 0
       printf '%s\n' "${out:-(gitleaks found something; its report gave no location)}"
@@ -328,32 +345,61 @@ scan_changes() {
     rm -f "$report"
     say "gitleaks couldn't run here (exit $rc), so the built-in patterns are used." >&2
   fi
-  if [ "$what" = staged ]; then
-    diff=$(git -C "$wt" diff --cached -U0 --no-color --no-ext-diff) || return 2
+  if [ "$1" = staged ]; then
+    out=$(scan_diff "$wt" --cached) || return 2
   else
-    [ "$what" != all ] || what=$(git -C "$wt" hash-object -t tree /dev/null) || return 2   # the empty tree
-    diff=$(git -C "$wt" diff -U0 --no-color --no-ext-diff "$what" HEAD) || return 2
+    empty=$(git -C "$wt" hash-object -t tree /dev/null) || return 2   # the empty tree
+    if [ "$1" = all ]; then
+      out=$(scan_diff "$wt" "$empty" HEAD) || return 2
+    else
+      # Each diff starts where HEAD left that ref, so a line the ref has dropped since isn't taken
+      # for one the branch adds. With no such commit, everything HEAD holds counts. A place has to
+      # come up against every ref: a line merged in from one of them is on origin already.
+      out=""; first=1
+      for ref; do
+        base=$(git -C "$wt" merge-base "$ref" HEAD 2>/dev/null) || base=$empty
+        more=$(scan_diff "$wt" "$base" HEAD) || return 2
+        if [ "$first" = 1 ]; then
+          out=$more; first=0
+        else
+          # Both lists go in on standard input, a blank line between them. As an argument, a long
+          # one is refused by the system, and the empty result would read as clean.
+          out=$(printf '%s\n' "$more" "" "$out" | awk '
+            $0 == ""  { second = 1; next }
+            !second   { seen[$0] = 1; next }
+            $0 in seen') || return 2
+        fi
+        [ -n "$out" ] || break
+      done
+    fi
   fi
-  out=$(printf '%s\n' "$diff" | awk -f "$SCRIPTS/leak-scan.awk") || return 2
   [ -n "$out" ] || return 0
   printf '%s\n' "$out"
   return 1
 }
-# Before pushing: scan what the branch adds to origin/$DEF, which may include commits made on
+scan_diff() {  # <worktree> <git diff arguments...>: the built-in patterns over the lines it adds
+  local wt="$1" diff; shift
+  diff=$(git -C "$wt" diff -U0 --no-color --no-ext-diff "$@") || return 2
+  printf '%s\n' "$diff" | awk -f "$SCRIPTS/leak-scan.awk" || return 2
+}
+# Before pushing, to land or to park: scan what the push adds, which may include commits made on
 # another machine or in a cloud session that no check ever saw.
-scan_landing() {  # [all]: everything HEAD holds, for a first push
-  local out rc
+scan_secrets() {  # <land|park> <all, or the refs on origin that the push adds to>
+  local verb="$1" out rc; shift
   if [ "$NOSCAN" = 1 ]; then
-    say "Secret scan of what lands: skipped (--no-scan)."
-  else
-    out=$(scan_changes "$WT" "${1:-origin/$DEF}"); rc=$?
-    case "$rc" in
-      0) ;;
-      1) printf '%s\n' "$out" | sed 's/^/  /' >&2
-         die "what $BRANCH adds to $DEF has secret-shaped values (above), so nothing was pushed. Look at each: a real secret has to come out of the branch's history, which is the user's call. If none is real (test fixtures, examples), land again with --no-scan" ;;
-      *) die "the secret scan of what $BRANCH adds couldn't run, so nothing was pushed. Run it with: $SELF check, or land again with --no-scan once you've looked at the changes yourself" ;;
-    esac
+    say "Secret scan of what $BRANCH would $verb: skipped (--no-scan)."
+    return 0
   fi
+  out=$(scan_changes "$WT" "$@"); rc=$?
+  case "$rc" in
+    0) ;;
+    1) printf '%s\n' "$out" | sed 's/^/  /' >&2
+       die "what $BRANCH would $verb has secret-shaped values (above), so nothing was pushed. Don't open those files in a session, or show those commits: that copies the value into it. Run $verb again with --no-scan only if this session made up every value named, or the user has looked and says none is real. Otherwise don't land it and don't park it, because both push it: leave $BRANCH and $(show "$WT") as they are and tell the user. Taking the value out of the branch's history is their call" ;;
+    *) die "the secret scan of what $BRANCH would $verb couldn't run, so nothing was pushed. Leave $BRANCH as it is and tell the user. Run $verb again with --no-scan only once they've looked at the changes and say so" ;;
+  esac
+}
+scan_landing() {  # [all]: everything HEAD holds, for a first push
+  scan_secrets land "${1:-origin/$DEF}"
   scan_public land "${1:-origin/$DEF}"
 }
 
@@ -841,6 +887,7 @@ cmd_finish() {
 }
 
 cmd_park() {
+  local -a refs; local ref
   parse_wt_m "$@"
   [ -z "$SUMMARY" ] || bad "park takes no -m: the branch's last commit message is its note"
   wt_info "$WTARG"
@@ -849,14 +896,15 @@ cmd_park() {
   [ "$KIND" != worktree ] || keep_ignored_or_die
   fetch "$REPO"
   remote_ahead_or_die
-  # What the push would add: beyond the branch's own copy on origin, else beyond the default branch.
-  if git -C "$WT" rev-parse -q --verify "refs/remotes/origin/$BRANCH" >/dev/null; then
-    scan_public park "origin/$BRANCH"
-  elif git -C "$WT" rev-parse -q --verify "refs/remotes/origin/$DEF" >/dev/null; then
-    scan_public park "origin/$DEF"
-  else
-    scan_public park all
-  fi
+  # What the push would add: beyond the branch's own copy on origin and beyond the default branch,
+  # whose lines a sync brings in and which are on origin already.
+  refs=()
+  for ref in "$BRANCH" "$DEF"; do
+    if git -C "$WT" rev-parse -q --verify "refs/remotes/origin/$ref" >/dev/null; then refs+=("origin/$ref"); fi
+  done
+  [ "${#refs[@]}" != 0 ] || refs=(all)
+  scan_secrets park "${refs[@]}"
+  scan_public park "${refs[0]}"
   git -C "$WT" push -q -u origin "$BRANCH" || die "couldn't push $BRANCH; nothing removed"
   say "Parked $BRANCH at $(git -C "$WT" rev-parse --short HEAD), pushed to origin."
   say "Its last commit message, which is what the next session reads:"
@@ -1048,7 +1096,7 @@ cmd_check() {
   case "$rc" in
     0) say "check: nothing secret-shaped in the staged changes ($tool)." ;;
     1) printf '%s\n' "$out"
-       printf 'last-drinks: the staged lines above may hold a secret, so stop before committing. Look at each one in the file: the patterns also catch test fixtures and examples.\n' >&2
+       printf 'last-drinks: the staged lines above may hold a secret, so stop before committing. Don'"'"'t open or print those files in a session: that copies the value into it. A value this session made up (a test fixture, an example) is fine to commit. Unstage any other file, leave it where it is, and tell the user its place and kind.\n' >&2
        exit 1 ;;
     *) printf 'last-drinks: the scan couldn'"'"'t run in %s\n' "$(show "$wt")" >&2; exit 2 ;;
   esac

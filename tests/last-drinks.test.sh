@@ -620,9 +620,94 @@ git -C "$WL" add conf.txt; git -C "$WL" commit -q -m "config"
 out=$(run land "$WL" 2>&1); rc=$?
 check "a branch that adds a secret-shaped value isn't landed" is "$rc$(has 'secret-shaped' && echo y)" 1y
 check "...naming the file and line, not the value" bash -c 'grep -q "conf.txt:1: \[AWS key\]" <<<"$1" && ! grep -q QQQQQQ <<<"$1"' _ "$out"
+check "...saying not to open the files in a session" bash -c 'grep -q "open those files in a session" <<<"$1" && ! grep -qi "look at" <<<"$1"' _ "$out"
 check "...and nothing reaches main" bash -c '! git --git-dir="$1" show main:conf.txt >/dev/null 2>&1' _ "$BOX/remote/demo.git"
 out=$(run finish "$WL" --no-scan 2>&1); rc=$?
-check "after a look, --no-scan lands it" is "$rc" 0
+check "with the value known to be made up, --no-scan lands it" is "$rc" 0
+
+# --- a file the check names is left out of the commit: nothing may push the user to commit it
+out=$(run start demo leftout 2>&1); WL="$WTS/b-$DAY-leftout/demo"
+commit_in "$WL" fine.txt fine "the rest of the work"
+printf 'aws_id = %s\n' "AK""IAQQQQQQQQQQQQQQQQ" > "$WL/conf2.txt"
+for cmd in finish land park; do
+  out=$(run "$cmd" "$WL" 2>&1); rc=$?
+  check "$cmd refuses with a flagged file left out, and says not to commit it" \
+    bash -c '[ "$2" = 1 ] && grep -q "secret check named one of these files, don.t commit" <<<"$1"' _ "$out" "$rc"
+done
+check "...with nothing pushed and the file kept" is "$(on_origin demo "b/$DAY-leftout" && echo pushed)$(test -f "$WL/conf2.txt" && echo kept)" kept
+
+# --- a park pushes too, so it's scanned the same way
+git -C "$WL" add conf2.txt; git -C "$WL" commit -q -m "WIP: config"
+out=$(run park "$WL" 2>&1); rc=$?
+check "a park that would push a secret-shaped value is stopped" is "$rc$(has 'secret-shaped' && echo y)" 1y
+check "...naming the file and line, not the value" bash -c 'grep -q "conf2.txt:1: \[AWS key\]" <<<"$1" && ! grep -q QQQQQQ <<<"$1"' _ "$out"
+check "...with nothing pushed and the worktree kept" is "$(on_origin demo "b/$DAY-leftout" && echo pushed)$(test -d "$WL" && echo kept)" kept
+out=$(run park "$WL" --no-scan 2>&1); rc=$?
+check "--no-scan parks it" is "$rc$(on_origin demo "b/$DAY-leftout" && echo pushed)" 0pushed
+out=$(run resume demo "b/$DAY-leftout" 2>&1)
+commit_in "$WL" fine.txt more "WIP: more"
+out=$(run park "$WL" 2>&1); rc=$?
+check "a second park scans only what it adds to the branch on origin" is "$rc" 0
+out=$(run start parkonly leak3 2>&1); WL="$WTS/b-$DAY-leak3/parkonly"
+printf 'aws_id = %s\n' "AK""IAQQQQQQQQQQQQQQQQ" > "$WL/conf3.txt"
+git -C "$WL" add conf3.txt; git -C "$WL" commit -q -m "WIP: config"
+out=$(run park "$WL" 2>&1); rc=$?
+check "a park-only repo is scanned too" is "$rc$(on_origin parkonly "b/$DAY-leak3" && echo pushed)" 1
+
+# --- a park's scan covers what the branch adds, not lines origin's default branch has or had.
+# With the built-in patterns, and with gitleaks where it's installed.
+make_repo scans main
+SCO="$BOX/other/scans"
+FIXTURE="auth = gh""p_Zq3Xr8Lm2Pd7Vt1Ns6Kw9Bh4Jc5Fy0Ga7Ue2Rb"
+OWN="auth = gh""p_Mk4Tz9Qw6Hs1Cx8Ld3Vb5Ny7Rj2Gf0Pe4Ua6Ti"
+modes=off; if command -v gitleaks >/dev/null 2>&1; then modes="off auto"; fi
+for mode in $modes; do
+  export LAST_DRINKS_GITLEAKS="$mode"
+  commit_in "$SCO" "old-$mode.txt" "$FIXTURE" "a fixture"; git -C "$SCO" push -q origin main
+  out=$(run start scans "dropped-$mode" 2>&1); WS="$WTS/b-$DAY-dropped-$mode/scans"
+  git -C "$SCO" rm -q "old-$mode.txt"; git -C "$SCO" commit -q -m "drop the fixture"; git -C "$SCO" push -q origin main
+  commit_in "$WS" "mine-$mode.txt" fine "WIP: mine"
+  out=$(run park "$WS" 2>&1); rc=$?
+  check "gitleaks $mode: a fixture the default branch has since dropped doesn't stop a park" \
+    is "$rc$(on_origin scans "b/$DAY-dropped-$mode" && echo pushed)" 0pushed
+
+  out=$(run start scans "back-$mode" 2>&1); WS="$WTS/b-$DAY-back-$mode/scans"
+  commit_in "$WS" "mine-$mode.txt" fine "WIP: mine"
+  out=$(run park "$WS" 2>&1)
+  commit_in "$SCO" "new-$mode.txt" "$FIXTURE" "another fixture"; git -C "$SCO" push -q origin main
+  out=$(run resume scans "b/$DAY-back-$mode" 2>&1); out=$(run sync "$WS" 2>&1)
+  check "gitleaks $mode: (the resumed branch has the default branch's new fixture)" test -f "$WS/new-$mode.txt"
+  commit_in "$WS" "mine-$mode.txt" more "WIP: more"
+  out=$(run park "$WS" 2>&1); rc=$?
+  check "gitleaks $mode: ...which doesn't stop the next park" is "$rc" 0
+  out=$(run resume scans "b/$DAY-back-$mode" 2>&1)
+  commit_in "$SCO" "newer-$mode.txt" "$FIXTURE" "and another"; git -C "$SCO" push -q origin main
+  out=$(run sync "$WS" 2>&1); commit_in "$WS" "own-$mode.txt" "$OWN" "WIP: own"
+  out=$(run park "$WS" 2>&1); rc=$?
+  check "gitleaks $mode: a value the branch adds itself still stops it, and only that is named" \
+    is "$rc$(has "own-$mode.txt:1: \[" && echo own)$(has "newer-$mode.txt" && echo newer)" 1own
+done
+if [ "$modes" != off ]; then
+  # LAST_DRINKS_GITLEAKS is still auto here. gitleaks reads each commit, so it names a value the
+  # files no longer hold: without the commit, whoever looks at that line sees nothing wrong.
+  out=$(run start scans gone 2>&1); WS="$WTS/b-$DAY-gone/scans"
+  commit_in "$WS" gone.txt "$OWN" "WIP: add it"; sha=$(git -C "$WS" rev-parse --short=7 HEAD)
+  printf 'harmless\n' > "$WS/gone.txt"; git -C "$WS" add gone.txt; git -C "$WS" commit -q -m "WIP: take it out"
+  out=$(run park "$WS" 2>&1); rc=$?
+  check "gitleaks auto: a value a later commit took out is named with the commit that holds it" \
+    is "$rc$(has "gone.txt:1: \[.*\] in commit $sha" && echo named)" 1named
+fi
+export LAST_DRINKS_GITLEAKS=off
+# Places already on origin can't hide a new one, however many there are: this list is longer than
+# Linux takes as one argument.
+out=$(run start scans long 2>&1); WS="$WTS/b-$DAY-long/scans"
+awk -v v="$FIXTURE" 'BEGIN { for (i = 1; i <= 4500; i++) print v }' > "$WS/many.txt"
+git -C "$WS" add many.txt; git -C "$WS" commit -q -m "WIP: fixtures"
+out=$(run park "$WS" --no-scan 2>&1); out=$(run resume scans "b/$DAY-long" 2>&1)
+commit_in "$WS" own-long.txt "$OWN" "WIP: own"
+out=$(run park "$WS" 2>&1); rc=$?
+check "a new value is still named after 4,500 places already on origin" \
+  is "$rc$(has "own-long.txt:1: \[" && echo own)$(has "many.txt" && echo many)" 1own
 
 # --- status with a repos folder that holds no clones (bash before 4.4 can't expand an empty array)
 mkdir -p "$BOX/emptyroot/notaclone" "$BOX/home4"

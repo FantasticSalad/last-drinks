@@ -146,10 +146,13 @@ Claude runs these commands for you. They're in `skills/last-drinks/scripts/last-
 `land`, `finish` and `park` take three more options, each for a case the close stops on:
 - `--any-branch` lands or parks a branch that isn't a session branch, and `finish` then keeps it;
 - `--discard-ignored` lets `finish` and `park` remove a worktree that holds ignored files;
-- `--no-scan` skips the secret scan of what lands, once the matches have been looked at and are
-  test fixtures or examples.
+- `--no-scan` skips the secret scan of what a landing or a park would push, for matches known to
+  be test fixtures or examples.
 
-The close uses the first only when you've said so.
+The close uses the first only when you've said so. It uses the last only for values it made up
+itself, or when you've looked and said they aren't real. It doesn't open a file the scan names,
+because that would copy the value into the conversation. A file it can't vouch for stays
+uncommitted, and the branch stays on your machine, until you've looked.
 
 Exit 0 means done, 1 means the session has to act (the message says what), and 2 means a bad
 command.

@@ -30,7 +30,7 @@
 | 3, 4 | `idea` flattens its text to one line of at most 500 characters and refuses anything the secret scan matches, naming the kind only. The session-start hook tells the next session how many ideas are waiting and where, never their text, so a line planted in the file can't speak to the session | Enforced, tested |
 | 2 | The helper never force-pushes, rebases, resets, stashes or cleans. Landing builds a merge commit with `git commit-tree` and pushes it on top of `origin`'s default branch. If the push is refused because another landing got there first, it fetches, merges again and retries, up to three times, and only once `origin` has really moved. It refuses to land or park with uncommitted changes. It fast-forwards a clone's own folder only when git can do that without touching uncommitted edits, and otherwise leaves it | Enforced, tested |
 | 2 | Deleting a branch's remote copy uses `--force-with-lease` on the commit checked, in `finish` and `prune`, so a push made since the check survives. `finish` refuses when the remote copy has commits the worktree lacks. `prune` deletes only a branch already on the default branch, or one that makes the same change as a named squash commit | Enforced, tested |
-| 3 | `check` scans the staged lines before each commit, and landing scans everything the branch adds before pushing, which covers commits made elsewhere. Both use gitleaks when it's installed and the plugin's own patterns otherwise, and print `file:line: [kind]` with no part of the line | Enforced; the patterns, the output and the landing scan are tested |
+| 3 | `check` scans the staged lines before each commit, and a landing or a park scans what it would add before pushing, which covers commits made elsewhere. Both use gitleaks when it's installed and the plugin's own patterns otherwise, and print `file:line: [kind]` with no part of the line | Enforced; the patterns, the output and the landing scan are tested |
 | 8 | Before removing a worktree, `finish` and `park` list ignored files that aren't caches or build output, and stop before landing anything. `--discard-ignored` goes ahead | Enforced, tested |
 | 9 | `land`, `finish` and `park` act only on session branches: the branch pattern from any machine, the `session branches` setting, and Claude Code's `worktree-*`. `--any-branch` lands another branch and keeps it. An `origin/HEAD` that names a branch `origin` no longer has stops every command, and a first push to a new remote happens only when it has no branches at all | Enforced, tested |
 | 9 | A repo's before-landing check that changes files in the worktree refuses the landing, so the tree checked is the tree that lands | Enforced, tested |
@@ -53,6 +53,10 @@
   error all allow the edit, so a broken hook never stops a session working.
 - **Secrets that don't look like secrets.** The built-in patterns find common key formats and
   secret-sounding assignments. A password in ordinary prose gets through. gitleaks catches more.
+- **What each scanner reads before a push.** The built-in patterns read the branch's overall
+  change, so a value one commit adds and a later one takes out isn't seen, though both commits
+  are pushed. gitleaks reads each commit, but not what a merge commit itself changes, such as a
+  conflict settled by hand.
 - **The repo's own checks.** A close runs what the repo says to run. Weak checks land weak work.
 - **`before landing` commands.** They run with the user's own rights. Whoever can edit the
   settings file can run a command at the next landing, so the skill never edits that file during
@@ -67,6 +71,66 @@ Please use a private security advisory on this repository (Security, then "Repor
 vulnerability"), not a public issue.
 
 ## Decision log
+
+### 0.3.1: each gitleaks finding is named at its own place
+
+- **Problem.** The helper printed a finding when it reached the rule's name in gitleaks' report.
+  gitleaks used to write that near the end of each finding, and now writes it first (seen in
+  8.30.1), so each finding came out with the place of the one before. The first had no place, and
+  the last file was never named. The commit still stopped, but whoever went by the places named
+  could clear them all and miss a real secret in the file left out. The test passed because two
+  rules matched its one line.
+- **Options.** (a) Read the fields in the new order. (b) Read them in any order, and print a
+  finding when the next one starts. (c) Use a JSON tool, which would be one more thing to install.
+- **Decision.** (b). A finding that lacks a field is still listed, with the gap shown. One from a
+  commit names the commit too, because a later commit may have taken the value out of the file
+  while the push still carries it.
+- **Verification.** Tests read canned reports in both orders, with one finding and with three, and
+  with a missing file name. With gitleaks installed, a test puts tokens in three files and checks
+  that all three places are named and no others, and another that a value a later commit took out
+  is named with its commit.
+
+### 0.3.1: a park is scanned for secrets before it pushes
+
+- **Problem.** Landing scanned what the branch adds, but `park` pushed it unscanned, though the
+  README said everything was scanned before a push. A secret committed without `check`, on a
+  branch whose before-landing check failed, went to the remote by being parked. A repo set to
+  park only was never scanned before a push.
+- **Options.** (a) Say in the README that a park isn't scanned. (b) Scan a park the way a landing
+  is scanned.
+- **Decision.** (b), over what the push would add beyond both the branch's own copy on `origin` and
+  the default branch. Lines the branch took from the default branch, when it left it or in a
+  sync, are on `origin` already, so they don't stop a park. `--no-scan` skips it, as it does for
+  a landing.
+- **Verification.** Tests: a park with a secret-shaped value stops with nothing pushed and the
+  worktree kept, in an ordinary repo and a park-only one; `--no-scan` parks it; a second park
+  scans only what's new. A fixture the default branch has dropped, or one a sync brought in,
+  doesn't stop a park, and a value the branch adds itself after a sync still does. Those run with
+  the built-in patterns, and with gitleaks where it's installed.
+
+### 0.3.1: a close doesn't open a file the secret scan names
+
+- **Problem.** The scans print a place and a kind, never the value, so that a secret stays out of
+  the session. The skill and the helper's messages then told the session to open each line and
+  look, to tell a real secret from a test fixture. Opening it puts the value in the conversation
+  and its transcript, which is what the scans avoid. An outside audit of the skill found it.
+- **Options.** (a) Leave it, since a real secret is rare. (b) Print the line with the value
+  masked. A mask that misses part of a value leaks it, which the first version of the scan did.
+  (c) Decide without opening the line, and leave what can't be decided to the user.
+- **Decision.** (c). A value the session made up itself isn't a secret. Any other match counts as
+  one until the user has looked: before a commit, the file is left out and listed by place;
+  before a push, nothing is pushed. `--no-scan` is for values the session made up, or the user's
+  word in the conversation. The rule covers the whole file, because a private key is named by its
+  first line and carries on below it.
+- **Cost.** `finish`, `land` and `park` refuse a worktree with uncommitted changes, so one file
+  left out keeps the whole branch on this machine until the user has looked, false alarms
+  included. Their refusal now says not to commit or delete a file the check named.
+- **Limits.** It's an instruction, like the rest of the skill. Nothing stops a session opening
+  the file for another reason, or being wrong about which values it made up.
+- **Verification.** Tests check that the messages at a commit and before a push say not to open
+  the files and don't say to look at them, and that all three commands refuse with a flagged file
+  left out and say not to commit it. An independent review found that refusal, the unscanned park
+  and the private key case before release.
 
 ### 0.3.0: with doxblock, a finding keeps the branch local
 
