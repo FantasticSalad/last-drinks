@@ -697,6 +697,56 @@ if [ "$modes" != off ]; then
   check "gitleaks auto: a value a later commit took out is named with the commit that holds it" \
     is "$rc$(has "gone.txt:1: \[.*\] in commit $sha" && echo named)" 1named
 fi
+# The user's git display settings don't blind the scan of a push: colour always on, a first commit
+# left out of the log, dates and commits shown another way.
+cp "$BOX/gitconfig" "$BOX/gitconfig.plain"
+for kv in color.ui=always log.showRoot=false log.date=relative format.pretty=oneline diff.noprefix=true "diff.conv.textconv=sh -c 'exit 1'"; do
+  git config --global "${kv%%=*}" "${kv#*=}"
+done
+for mode in $modes; do
+  export LAST_DRINKS_GITLEAKS="$mode"
+  out=$(run start scans "odd-$mode" 2>&1); WS="$WTS/b-$DAY-odd-$mode/scans"
+  mkdir -p "$WS/b"; printf '*.conv diff=conv\n' > "$WS/.gitattributes"; git -C "$WS" add .gitattributes
+  commit_in "$WS" "b/odd.txt" "$OWN" "WIP: odd"; commit_in "$WS" odd.conv "$OWN" "WIP: odd too"
+  out=$(run park "$WS" 2>&1); rc=$?
+  check "gitleaks $mode, odd display settings: a park still stops, naming both files" \
+    is "$rc$(has "b/odd.txt:1: \[" && echo one)$(has "odd.conv:1: \[" && echo two)" 1onetwo
+  if [ "$mode" != off ]; then
+    commit=$(git -C "$WS" log --no-color --format=%h --abbrev=7 -n 1 -- b/odd.txt)
+    check "gitleaks $mode, ...and the commit that holds the first" has "b/odd.txt:1: \[.*\] in commit $commit"
+  fi
+  # A first push: the value is in the very first commit.
+  git init -q --bare -b main "$BOX/remote/first-$mode.git"
+  git init -q -b main "$BOX/first-$mode"; git -C "$BOX/first-$mode" remote add origin "$BOX/remote/first-$mode.git"
+  commit_in "$BOX/first-$mode" root.txt "$OWN" "first"
+  out=$(run start "$BOX/first-$mode" "first-$mode" 2>&1)
+  out=$(run land "$(sed -n 's/^Worktree: //p' <<<"$out")" 2>&1); rc=$?
+  check "gitleaks $mode, ...and so does a first push, whose first commit holds one" \
+    is "$rc$(has "root.txt:1: \[" && echo named)$(on_origin "first-$mode" main && echo pushed)" 1named
+done
+cp "$BOX/gitconfig.plain" "$BOX/gitconfig"
+# A script saved as UTF-16 is binary to git until the commit that saves it as plain text, and
+# binary in that commit too, though the branch's overall change shows it as text.
+utf16() { local i; printf '\377\376'; for ((i = 0; i < ${#1}; i++)); do printf '%s\000' "${1:$i:1}"; done; printf '\r\000\n\000'; }
+for mode in $modes; do
+  export LAST_DRINKS_GITLEAKS="$mode"
+  out=$(run start scans "utf-$mode" 2>&1); WS="$WTS/b-$DAY-utf-$mode/scans"
+  utf16 "nothing yet" > "$WS/s.ps1"; git -C "$WS" add s.ps1; git -C "$WS" commit -q -m "WIP: script"
+  out=$(run park "$WS" 2>&1); rc=$?
+  check "gitleaks $mode: a UTF-16 script with nothing in it parks" is "$rc" 0
+  out=$(run resume scans "b/$DAY-utf-$mode" 2>&1)
+  printf '%s\n' "$OWN" > "$WS/s.ps1"; git -C "$WS" add s.ps1; git -C "$WS" commit -q -m "WIP: as plain text"
+  out=$(run park "$WS" 2>&1); rc=$?
+  check "gitleaks $mode: a value added in the commit that saves it as plain text stops the next" \
+    is "$rc$(has "s.ps1:1: \[" && echo named)" 1named
+  # A replace ref shows git something else than the push sends.
+  out=$(run start scans "swap-$mode" 2>&1); WS="$WTS/b-$DAY-swap-$mode/scans"
+  commit_in "$WS" swap.txt "$OWN" "WIP: swap"
+  git -C "$WS" replace "$(git -C "$WS" rev-parse HEAD:swap.txt)" "$(printf 'harmless\n' | git -C "$WS" hash-object -w --stdin)"
+  out=$(run park "$WS" 2>&1); rc=$?
+  check "gitleaks $mode: a replace ref doesn't hide a value" is "$rc$(has "swap.txt:1: \[" && echo named)" 1named
+  git -C "$WS" replace -d "$(GIT_NO_REPLACE_OBJECTS=1 git -C "$WS" rev-parse HEAD:swap.txt)" >/dev/null
+done
 export LAST_DRINKS_GITLEAKS=off
 # Places already on origin can't hide a new one, however many there are: this list is longer than
 # Linux takes as one argument.

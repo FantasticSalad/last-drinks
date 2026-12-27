@@ -10,21 +10,59 @@
 function rep(s, n,   r, i) { r = ""; for (i = 0; i < n; i++) r = r s; return r }
 function more(s, n) { return rep(s, n) s "*" }        # s, n or more times
 
+# add <kind> <text it always holds> <pattern>. A line with none of those texts is passed over without
+# trying the patterns, which makes a large file take seconds, not minutes.
+function add(kind, always, pattern) {
+  label[++N] = kind; re[N] = pattern
+  quick = quick (N > 1 ? "|" : "") always
+}
+
+# The kind of the first pattern a text matches, or nothing.
+function keyed(t,   i) {
+  if (t ~ quick) for (i = 1; i <= N; i++) if (match(t, re[i])) return label[i]
+  return ""
+}
+
+# Whether a line with NULs in it is UTF-16 text: about every other character is one, and never two
+# together. In a program or a library they come in runs, between one string and the next.
+function wide(t,   n, len) {
+  if (index(t, NUL NUL)) return 0
+  len = length(t); n = gsub(NUL, "", t)
+  return n * 5 >= len * 2
+}
+
+# What a line holds, or nothing. In a program, words such as "password" sit beside text that has
+# nothing to do with them, so there only the key formats count, in plain strings and UTF-16 ones.
+function holds(t,   bare, kind) {
+  if (index(t, NUL)) {
+    if (!wide(t)) {
+      bare = t; gsub(NUL, " ", t)
+      kind = keyed(t)
+      if (kind != "") return kind
+      gsub(NUL NUL "+", " ", bare); gsub(NUL, "", bare)
+      return keyed(bare)
+    }
+    gsub(NUL, "", t)
+  }
+  kind = keyed(t)
+  return kind == "" && assigned(t) ? "assigned secret" : kind
+}
+
 BEGIN {
+  NUL = "\001"                                        # the helper swaps them: some awks stop at a NUL
   W = "[A-Za-z0-9_-]"
+  D = "[0-9]"
   B = "(^|[^A-Za-z0-9_])"                             # what a word boundary would be
-  n = 0
-  label[++n] = "private key";        re[n] = "-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----"
-  label[++n] = "API key";            re[n] = B "sk-(ant-|proj-)?" more(W, 20)
-  label[++n] = "GitHub token";       re[n] = B "(gh[pousr]_" more("[A-Za-z0-9]", 30) "|github_pat_" more("[A-Za-z0-9_]", 20) ")"
-  label[++n] = "AWS key";            re[n] = B "(AKIA|ASIA)" rep("[0-9A-Z]", 16) "([^0-9A-Za-z]|$)"
-  label[++n] = "Google API key";     re[n] = B "AIza" rep(W, 35)
-  label[++n] = "Google OAuth value"; re[n] = B "(ya29[.]" more(W, 20) "|1//0" more(W, 30) "|GOCSPX-" more(W, 20) ")"
-  label[++n] = "Slack token";        re[n] = B "xox[abprs]-" more("[0-9A-Za-z-]", 10)
-  label[++n] = "Telegram bot token"; re[n] = B rep("[0-9]", 8) "[0-9]?[0-9]?:" rep(W, 35) "([^A-Za-z0-9_-]|$)"
-  label[++n] = "JWT";                re[n] = B "eyJ" more(W, 10) "[.]eyJ" more(W, 10) "[.]"
-  label[++n] = "bearer token";       re[n] = B "Bearer[ \t]+" more("[A-Za-z0-9._~+/-]", 20)
-  N = n
+  add("private key", "PRIVATE KEY", "-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----")
+  add("API key", "sk-", B "sk-(ant-|proj-)?" more(W, 20))
+  add("GitHub token", "gh[pousr]_|github_pat_", B "(gh[pousr]_" more("[A-Za-z0-9]", 30) "|github_pat_" more("[A-Za-z0-9_]", 20) ")")
+  add("AWS key", "AKIA|ASIA", B "(AKIA|ASIA)" rep("[0-9A-Z]", 16) "([^0-9A-Za-z]|$)")
+  add("Google API key", "AIza", B "AIza" rep(W, 35))
+  add("Google OAuth value", "ya29[.]|1//0|GOCSPX-", B "(ya29[.]" more(W, 20) "|1//0" more(W, 30) "|GOCSPX-" more(W, 20) ")")
+  add("Slack token", "xox[abprs]-", B "xox[abprs]-" more("[0-9A-Za-z-]", 10))
+  add("Telegram bot token", rep(D, 8) ":", B rep(D, 8) "[0-9]?[0-9]?:" rep(W, 35) "([^A-Za-z0-9_-]|$)")
+  add("JWT", "eyJ", B "eyJ" more(W, 10) "[.]eyJ" more(W, 10) "[.]")
+  add("bearer token", "Bearer", B "Bearer[ \t]+" more("[A-Za-z0-9._~+/-]", 20))
 }
 
 # A literal given to a secret-sounding name, such as password, DB_PASSWORD, githubToken,
@@ -34,6 +72,7 @@ BEGIN {
 # calls), ALL_CAPS names, file names and URLs.
 function assigned(t,   low, start, m, ident, rest, q, j, c, val) {
   low = tolower(t)
+  if (low !~ /password|passwd|secret|token|api[_-]?key|access[_-]?key/) return 0   # the quick test
   if (!match(low, /(^|[^a-z0-9_.-])[a-z0-9_.-]*(password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)[a-z0-9_.-]*["']?[ \t]*(:[ \t]*[a-z][a-z0-9_.<>]*[ \t]*)?[=:][ \t]*/)) return 0
   start = RSTART + RLENGTH
   m = substr(low, RSTART, RLENGTH)
@@ -65,9 +104,8 @@ function assigned(t,   low, start, m, ident, rest, q, j, c, val) {
   c = substr($0, 1, 1)
   if (c == "+") {
     new_left--
-    text = substr($0, 2)
-    for (i = 1; i <= N; i++) if (match(text, re[i])) { print path ":" line ": [" label[i] "]"; line++; next }
-    if (assigned(text)) print path ":" line ": [assigned secret]"
+    kind = holds(substr($0, 2))
+    if (kind != "") print path ":" line ": [" kind "]"
     line++
     next
   }

@@ -1,5 +1,14 @@
 # Last Drinks
 
+<p align="center">
+  <a href="#install-and-try-it">
+    <picture>
+      <source media="(max-width: 600px)" srcset="docs/visuals/last-call-small.png">
+      <img src="docs/visuals/last-call.png" alt="Last Drinks. Last call for your session. Say “close session” to land finished work after checks. The rest stays on a branch with a note for next time. The innkeeper rings the closing bell over a knight asleep at the bar. Install for Claude Code.">
+    </picture>
+  </a>
+</p>
+
 I run more agent sessions at once than is probably sensible, on more than one machine. Left
 alone, they end a session the way I leave a kitchen. A branch nearly landed, a fix in a worktree
 nobody will open again, and the only explanation in a conversation I'm about to clear. Then next
@@ -72,9 +81,18 @@ close then pushes only the branch, and the report says it's waiting for you.
 - A remote for each repo to land into.
 - For repos that land through pull requests: the GitHub CLI (`gh`), signed in.
 - Optional: [gitleaks](https://github.com/gitleaks/gitleaks). When it's installed, the secret check
-  before each commit uses it; otherwise the plugin's own patterns run.
+  uses it, and the plugin's own patterns read the files it can't. Otherwise the patterns do it all.
 
 ## How a close goes
+
+<p align="center">
+  <a href="docs/visuals/next-shift.png">
+    <picture>
+      <source media="(max-width: 600px)" srcset="docs/visuals/next-shift-small.png">
+      <img src="docs/visuals/next-shift.png" alt="Parked branch. New cog fitted. Test still fails. The bridge jams under a loaded cart. The next knight compares a drawing in the handoff note with the winch.">
+    </picture>
+  </a>
+</p>
 
 1. **Check first.** Most closes find everything landed already, and stop there with a two-line
    report.

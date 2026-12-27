@@ -298,59 +298,127 @@ land_gates() {
   say "Before landing: passed."
 }
 
-# Secret-shaped values: gitleaks when it's installed, the built-in patterns otherwise. Prints
-# "file:line: [kind]" for each, never any of the line itself, and from gitleaks " in commit <sha>"
-# for a commit that isn't pushed yet. 0 clean, 1 found some, 2 couldn't run.
+# Secret-shaped values. gitleaks reads what it can when it's installed, and the built-in patterns read
+# what it doesn't: everything when it isn't there or stopped part way, and otherwise the files git
+# calls binary, which gitleaks passes over without a word. SCAN_OUT gets "file:line: [kind]" for
+# each, never any of the line itself, and from gitleaks " in commit <sha>" for a commit that isn't
+# pushed yet. SCAN_TOOL says what looked. 0 clean, 1 found some, 2 couldn't run.
 #   scan_changes <worktree> staged       the staged lines
 #   scan_changes <worktree> all          everything HEAD holds (a first push, with nothing on origin)
 #   scan_changes <worktree> <ref>...     what HEAD adds beyond every one of these refs
+SCAN_OUT=""; SCAN_TOOL=""
 scan_changes() {
-  local wt="$1" out more rc report opts ref base empty first; shift
+  local rc=2 found="" more which=all-files
+  # A replace ref on this machine shows git other content than the push sends.
+  local -x GIT_NO_REPLACE_OBJECTS=1
+  SCAN_TOOL=built-in
   if [ "$(lower "${LAST_DRINKS_GITLEAKS:-auto}")" != off ] && command -v gitleaks >/dev/null 2>&1; then
-    report=$(mktemp "${TMPDIR:-/tmp}/last-drinks-scan.XXXXXX") || return 2
-    if [ "$1" = staged ]; then
-      (cd "$wt" && gitleaks git --staged --redact --no-banner --exit-code 9 --report-format json --report-path "$(canon "$report")" >/dev/null 2>&1); rc=$?
-    else
-      opts="HEAD --not $*"; [ "$1" != all ] || opts=HEAD
-      (cd "$wt" && gitleaks git --log-opts="$opts" --redact --no-banner --exit-code 9 --report-format json --report-path "$(canon "$report")" >/dev/null 2>&1); rc=$?
-    fi
-    if [ "$rc" = 0 ] || [ "$rc" = 9 ]; then
-      # The report holds each finding's File, StartLine, RuleID and Commit (empty for staged lines);
-      # Match and Secret are redacted, and none of it but those four fields is printed. Their order
-      # has changed between gitleaks versions, so a finding is printed when the next one starts, or
-      # at the end. One that lacks a field is still listed: a session decides by the places named,
-      # so none may go missing. The commit matters because the line is the file's as of that
-      # commit: a later one may have taken the value out, and the push still carries it.
-      out=$(awk -F'"' '
-        function finding() {
-          if (file == "" && line == "" && rule == "") return
-          if (file == "") file = "(file not given)"
-          if (line == "") line = "?"
-          if (rule == "") rule = "secret"
-          if (commit != "") commit = " in commit " substr(commit, 1, 7)
-          print file ":" line ": [" rule "]" commit
-          file = ""; line = ""; rule = ""; commit = ""
-        }
-        /^[ \t]*[{]/          { finding() }
-        /^[ \t]*"StartLine":/ { line = $0; gsub(/[^0-9]/, "", line) }
-        /^[ \t]*"File":/      { file = $4 }
-        /^[ \t]*"RuleID":/    { rule = $4 }
-        /^[ \t]*"Commit":/    { commit = $4 }
-        END                   { finding() }' "$report")
-      rm -f "$report"
-      [ "$rc" = 0 ] && return 0
-      printf '%s\n' "${out:-(gitleaks found something; its report gave no location)}"
-      return 1
-    fi
-    rm -f "$report"
-    say "gitleaks couldn't run here (exit $rc), so the built-in patterns are used." >&2
+    found=$(scan_gitleaks "$@"); rc=$?
+    [ "$rc" = 2 ] || { which=binary; SCAN_TOOL=gitleaks; }
   fi
+  more=$(scan_builtin "$which" "$@"); rc=$?
+  SCAN_OUT=$found
+  [ -z "$found" ] || [ -z "$more" ] || SCAN_OUT="$SCAN_OUT"$'\n'
+  SCAN_OUT="$SCAN_OUT$more"
+  [ "$rc" != 2 ] || return 2
+  [ -z "$SCAN_OUT" ]
+}
+
+# The config keys of the file converters (textconv) set up for a repo, one a line. Git for Windows
+# comes with one for Word, PDF and RTF files.
+converters() { git -C "$1" config --name-only --get-regexp '^diff\..*\.textconv$' 2>/dev/null | sort -u; }
+
+# The same changes through gitleaks. 0 clean, 1 found some, 2 it didn't run or didn't read
+# everything: a line on stderr says which, and what it did find is printed all the same.
+scan_gitleaks() {
+  local wt="$1" mode="$2" report log out rc why=""; shift
+  report=$(mktemp "${TMPDIR:-/tmp}/last-drinks-scan.XXXXXX") || return 2
+  log=$(mktemp "${TMPDIR:-/tmp}/last-drinks-scan.XXXXXX") || { rm -f "$report"; return 2; }
+  (
+    cd "$wt" || exit 2
+    # gitleaks reads what `git diff` and `git log -p` print, and the user's display settings change
+    # that: with colour always on it reads nothing and calls it clean, and others hide the first
+    # commit, name the wrong file or line, or lose the commit. So they're set back for it, after any
+    # settings already passed this way. That needs git 2.31; before it, the checks on the log below
+    # stand. Settings given to an outer git with -c would win over these, so they're left out.
+    unset GIT_CONFIG_PARAMETERS GIT_DIFF_OPTS
+    n=${GIT_CONFIG_COUNT:-0}
+    use() { export "GIT_CONFIG_KEY_$n=$1" "GIT_CONFIG_VALUE_$n=$2"; n=$((n + 1)); export GIT_CONFIG_COUNT="$n"; }
+    use color.ui false; use color.diff false
+    use diff.noprefix false; use diff.mnemonicPrefix false; use diff.srcPrefix a/; use diff.dstPrefix b/
+    use diff.interHunkContext 0
+    use log.showRoot true; use log.showSignature false; use log.date default; use format.pretty medium
+    # A converter shows something other than what's committed, or fails and ends the scan. git log can
+    # be told to skip them. gitleaks takes no options for git diff, so for staged lines each one
+    # hands the file over as it is, and git isn't to keep a copy of what it hands over.
+    if [ "$mode" = staged ]; then
+      while IFS= read -r key; do
+        [ -z "$key" ] || { use "$key" cat; use "${key%.textconv}.cachetextconv" false; }
+      done < <(converters .)
+      set -- --staged
+    elif [ "$mode" = all ]; then
+      set -- --log-opts="--no-textconv --no-ext-diff HEAD --"
+    else
+      set -- --log-opts="--no-textconv --no-ext-diff HEAD --not $* --"
+    fi
+    gitleaks git "$@" --redact --no-banner --no-color --exit-code 9 --report-format json --report-path "$(canon "$report")"
+  ) >"$log" 2>&1; rc=$?
+  # gitleaks exits 0 when git stopped part way, or gave it nothing it could read. Its log says so.
+  # None of the log is printed: git's errors in it can quote anything.
+  if [ "$rc" != 0 ] && [ "$rc" != 9 ]; then why="couldn't run here (exit $rc)"
+  elif grep -qE '(^|[^A-Za-z]|\[[0-9;]*m)(ERR|FTL)([^A-Za-z]|$)' "$log"; then why="couldn't read everything here"
+  elif grep -q 'scanned ~0 bytes' "$log"; then why="read nothing here"
+  elif [ "$mode" != staged ] && grep -qE '(^|[^0-9])0 commits scanned' "$log"; then why="read nothing here"
+  fi
+  rm -f "$log"
+  if [ "$rc" = 9 ]; then
+    # The report holds each finding's File, StartLine, RuleID and Commit (empty for staged lines);
+    # Match and Secret are redacted, and none of it but those four fields is printed. Their order
+    # has changed between gitleaks versions, so a finding is printed when the next one starts, or
+    # at the end. One that lacks a field is still listed: a session decides by the places named,
+    # so none may go missing. The commit matters because the line is the file's as of that
+    # commit: a later one may have taken the value out, and the push still carries it.
+    out=$(awk -F'"' '
+      function finding() {
+        if (file == "" && line == "" && rule == "") return
+        if (file == "") file = "(file not given)"
+        if (line == "") line = "?"
+        if (rule == "") rule = "secret"
+        if (commit != "") commit = " in commit " substr(commit, 1, 7)
+        print file ":" line ": [" rule "]" commit
+        file = ""; line = ""; rule = ""; commit = ""
+      }
+      /^[ \t]*[{]/          { finding() }
+      /^[ \t]*"StartLine":/ { line = $0; gsub(/[^0-9]/, "", line) }
+      /^[ \t]*"File":/      { file = $4 }
+      /^[ \t]*"RuleID":/    { rule = $4 }
+      /^[ \t]*"Commit":/    { commit = $4 }
+      END                   { finding() }' "$report")
+    printf '%s\n' "${out:-(gitleaks found something; its report gave no location)}"
+  fi
+  rm -f "$report"
+  if [ -n "$why" ]; then
+    say "gitleaks $why, so the built-in patterns are used." >&2
+    return 2
+  fi
+  [ "$rc" = 0 ]
+}
+
+# The same changes through the built-in patterns, printed the same way: in every file, or only in
+# the ones git calls binary.
+scan_builtin() {  # <all-files|binary> <worktree> <staged, all, or refs>
+  local which="$1" wt="$2" out more ref base empty first rec listed=0; local -a BINARY; shift 2
+  BINARY=()
+  while IFS= read -r -d '' rec; do
+    case "$rec" in f*) BINARY+=("${rec#f}") ;; done) listed=1 ;; esac
+  done < <(binary_files "$wt" "$@")
+  [ "$listed" = 1 ] || return 2
   if [ "$1" = staged ]; then
-    out=$(scan_diff "$wt" --cached) || return 2
+    out=$(scan_diff "$which" "$wt" --cached) || return 2
   else
     empty=$(git -C "$wt" hash-object -t tree /dev/null) || return 2   # the empty tree
     if [ "$1" = all ]; then
-      out=$(scan_diff "$wt" "$empty" HEAD) || return 2
+      out=$(scan_diff "$which" "$wt" "$empty" HEAD) || return 2
     else
       # Each diff starts where HEAD left that ref, so a line the ref has dropped since isn't taken
       # for one the branch adds. With no such commit, everything HEAD holds counts. A place has to
@@ -358,7 +426,7 @@ scan_changes() {
       out=""; first=1
       for ref; do
         base=$(git -C "$wt" merge-base "$ref" HEAD 2>/dev/null) || base=$empty
-        more=$(scan_diff "$wt" "$base" HEAD) || return 2
+        more=$(scan_diff "$which" "$wt" "$base" HEAD) || return 2
         if [ "$first" = 1 ]; then
           out=$more; first=0
         else
@@ -377,25 +445,105 @@ scan_changes() {
   printf '%s\n' "$out"
   return 1
 }
-scan_diff() {  # <worktree> <git diff arguments...>: the built-in patterns over the lines it adds
-  local wt="$1" diff; shift
-  diff=$(git -C "$wt" diff -U0 --no-color --no-ext-diff "$@") || return 2
-  printf '%s\n' "$diff" | awk -f "$SCRIPTS/leak-scan.awk" || return 2
+# Every file git calls binary in what a scan covers, each as "f<path>" and a NUL, then "done" if git
+# could say. gitleaks passes over these: pictures and programs, but also UTF-16 text and files a
+# .gitattributes marks -diff. For a push, a file counts if any commit shows it as binary, because
+# gitleaks reads commit by commit, or if the whole change does, because a merge isn't shown.
+binary_files() {  # <worktree> <staged, all, or refs>
+  local wt="$1" empty base ref; shift
+  if [ "$1" = staged ]; then
+    binary_in "$wt" diff --cached || return
+  else
+    empty=$(git -C "$wt" hash-object -t tree /dev/null) || return
+    if [ "$1" = all ]; then
+      binary_in "$wt" log --format= HEAD && binary_in "$wt" diff "$empty" HEAD || return
+    else
+      binary_in "$wt" log --format= HEAD --not "$@" || return
+      for ref; do
+        base=$(git -C "$wt" merge-base "$ref" HEAD 2>/dev/null) || base=$empty
+        binary_in "$wt" diff "$base" HEAD || return
+      done
+    fi
+  fi
+  printf 'done\0'
 }
+binary_in() {  # <worktree> <diff|log> <its arguments...>
+  local wt="$1" cmd="$2" rec tab=$'\t'; shift 2
+  git -C "$wt" -c log.showRoot=true -c log.showSignature=false "$cmd" --numstat -z --no-renames \
+    --no-color --no-ext-diff --no-textconv "$@" -- |
+    while IFS= read -r -d '' rec; do
+      while [ "${rec#$'\n'}" != "$rec" ]; do rec=${rec#$'\n'}; done
+      case "$rec" in "-$tab-$tab"*) printf 'f%s\0' "${rec#"-$tab-$tab"}" ;; esac
+    done
+  [ "${PIPESTATUS[0]}" = 0 ]
+}
+
+# The places in one diff, each once. Files are read as text whatever git makes of them, so what's
+# scanned is what's committed. One git calls binary is read as its converter shows it too, which
+# can reach inside a PDF.
+scan_diff() {  # <all-files|binary> <worktree> <git diff arguments...>
+  local which="$1" wt="$2" path size=0 st; local -a some; shift 2
+  some=()
+  {
+    if [ "$which" = all-files ]; then places "$wt" --text --no-textconv "$@" -- || exit 2; fi
+    if [ "${#BINARY[@]}" != 0 ]; then
+      # A few files at a time: Windows limits how long a command can be.
+      for path in "${BINARY[@]}" ""; do
+        if [ "${#some[@]}" != 0 ] && { [ -z "$path" ] || [ "$size" -gt 8000 ]; }; then
+          scan_binary "$which" "$wt" "$@" -- "${some[@]}" || exit 2
+          some=(); size=0
+        fi
+        [ -z "$path" ] || { some+=("$path"); size=$((size + ${#path} + 1)); }
+      done
+    fi
+  } | awk '!seen[$0]++'
+  st="${PIPESTATUS[*]}"
+  [ "$st" = "0 0" ]
+}
+scan_binary() {  # <all-files|binary> <worktree> <git diff arguments...> -- <files...>
+  local which="$1" wt="$2" path; local -a args; shift 2
+  if [ "$which" = binary ]; then places "$wt" --text --no-textconv "$@" || return 2; fi
+  [ -n "$(converters "$wt")" ] || return 0
+  places "$wt" --textconv "$@" 2>/dev/null && return 0
+  # git stops at the first file its converter fails on, so the rest are taken one by one.
+  args=()
+  while [ "$1" != -- ]; do args+=("$1"); shift; done
+  shift
+  for path; do
+    places "$wt" --textconv "${args[@]}" -- "$path" 2>/dev/null ||
+      say "git's converter failed on $path, so it was read only as it's stored." >&2
+  done
+  return 0
+}
+places() {  # <worktree> <git diff arguments...>: the built-in patterns over the lines one diff adds
+  local wt="$1" key st; local -a plain; shift
+  plain=(-c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.srcPrefix=a/ -c diff.dstPrefix=b/)
+  while IFS= read -r key; do
+    [ -z "$key" ] || plain+=(-c "${key%.textconv}.cachetextconv=false")
+  done < <(converters "$wt")
+  # leak-scan.awk takes \001 for a NUL, which not every awk can read. Any step that fails is a scan
+  # that couldn't run.
+  git -C "$wt" --literal-pathspecs "${plain[@]}" diff -U0 --no-color --no-ext-diff "$@" |
+    LC_ALL=C tr '\000' '\001' | LC_ALL=C awk -f "$SCRIPTS/leak-scan.awk"
+  st="${PIPESTATUS[*]}"
+  [ "$st" = "0 0 0" ]
+}
+
 # Before pushing, to land or to park: scan what the push adds, which may include commits made on
 # another machine or in a cloud session that no check ever saw.
 scan_secrets() {  # <land|park> <all, or the refs on origin that the push adds to>
-  local verb="$1" out rc; shift
+  local verb="$1" rc; shift
   if [ "$NOSCAN" = 1 ]; then
     say "Secret scan of what $BRANCH would $verb: skipped (--no-scan)."
     return 0
   fi
-  out=$(scan_changes "$WT" "$@"); rc=$?
+  scan_changes "$WT" "$@"; rc=$?
   case "$rc" in
     0) ;;
-    1) printf '%s\n' "$out" | sed 's/^/  /' >&2
-       die "what $BRANCH would $verb has secret-shaped values (above), so nothing was pushed. Don't open those files in a session, or show those commits: that copies the value into it. Run $verb again with --no-scan only if this session made up every value named, or the user has looked and says none is real. Otherwise don't land it and don't park it, because both push it: leave $BRANCH and $(show "$WT") as they are and tell the user. Taking the value out of the branch's history is their call" ;;
-    *) die "the secret scan of what $BRANCH would $verb couldn't run, so nothing was pushed. Leave $BRANCH as it is and tell the user. Run $verb again with --no-scan only once they've looked at the changes and say so" ;;
+    1) printf '%s\n' "$SCAN_OUT" | sed 's/^/  /' >&2
+       die "what $BRANCH would $verb has secret-shaped values (above), so nothing was pushed. Don't open those files in a session, or show those commits: that copies the value into it. Run $verb again with --no-scan only if this session added every line named and made up what's on it, or the user has looked and says none is real. Otherwise don't land it and don't park it, because both push it: leave $BRANCH and $(show "$WT") as they are and tell the user. Taking the value out of the branch's history is their call" ;;
+    *) [ -z "$SCAN_OUT" ] || printf '%s\n' "$SCAN_OUT" | sed 's/^/  /' >&2
+       die "the secret scan of what $BRANCH would $verb couldn't run, so nothing was pushed. Leave $BRANCH as it is and tell the user. Run $verb again with --no-scan only once they've looked at the changes and say so" ;;
   esac
 }
 scan_landing() {  # [all]: everything HEAD holds, for a first push
@@ -1083,22 +1231,23 @@ cmd_status() {
   say "Session branches here match: $(session_globs). A branch's last commit message says what it's for: git -C <repo> log -1 origin/<branch>"
 }
 
-# Secret-shaped values in the staged lines: gitleaks when it's installed, the built-in patterns
-# otherwise. Prints "file:line: [kind]", never any of the line. 0 clean, 1 found some, 2 couldn't run.
+# Secret-shaped values in the staged lines (scan_changes). Prints "file:line: [kind]", never any of
+# the line. 0 clean, 1 found some, 2 couldn't run.
 cmd_check() {
-  local wt out rc tool=built-in
+  local wt top rc
   [ $# -eq 1 ] || bad "usage: $SELF check <worktree>"
   [ -d "$1" ] || { printf 'last-drinks: no such folder: %s\n' "$(show "$1")" >&2; exit 2; }
   wt=$(canon "$1")
-  git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 || { printf 'last-drinks: %s\n' "$(show "$wt") isn't a git worktree" >&2; exit 2; }
-  if [ "$(lower "${LAST_DRINKS_GITLEAKS:-auto}")" != off ] && command -v gitleaks >/dev/null 2>&1; then tool=gitleaks; fi
-  out=$(scan_changes "$wt" staged); rc=$?
+  top=$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null) || { printf 'last-drinks: %s\n' "$(show "$wt") isn't a git worktree" >&2; exit 2; }
+  wt=$(canon "$top")   # all of it, when given a folder inside
+  scan_changes "$wt" staged; rc=$?
   case "$rc" in
-    0) say "check: nothing secret-shaped in the staged changes ($tool)." ;;
-    1) printf '%s\n' "$out"
-       printf 'last-drinks: the staged lines above may hold a secret, so stop before committing. Don'"'"'t open or print those files in a session: that copies the value into it. A value this session made up (a test fixture, an example) is fine to commit. Unstage any other file, leave it where it is, and tell the user its place and kind.\n' >&2
+    0) say "check: nothing secret-shaped in the staged changes ($SCAN_TOOL)." ;;
+    1) printf '%s\n' "$SCAN_OUT"
+       printf 'last-drinks: the staged lines above may hold a secret, so stop before committing. Don'"'"'t open or print those files in a session: that copies the value into it. Commit them only if this session added every line named and made up the value on it (a test fixture, an example). A key that a command generated counts as real. Unstage any other file, leave it where it is, and tell the user its place and kind.\n' >&2
        exit 1 ;;
-    *) printf 'last-drinks: the scan couldn'"'"'t run in %s\n' "$(show "$wt")" >&2; exit 2 ;;
+    *) [ -z "$SCAN_OUT" ] || printf '%s\n' "$SCAN_OUT"
+       printf 'last-drinks: the scan couldn'"'"'t run in %s\n' "$(show "$wt")" >&2; exit 2 ;;
   esac
 }
 

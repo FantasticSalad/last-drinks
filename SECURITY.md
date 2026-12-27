@@ -30,7 +30,7 @@
 | 3, 4 | `idea` flattens its text to one line of at most 500 characters and refuses anything the secret scan matches, naming the kind only. The session-start hook tells the next session how many ideas are waiting and where, never their text, so a line planted in the file can't speak to the session | Enforced, tested |
 | 2 | The helper never force-pushes, rebases, resets, stashes or cleans. Landing builds a merge commit with `git commit-tree` and pushes it on top of `origin`'s default branch. If the push is refused because another landing got there first, it fetches, merges again and retries, up to three times, and only once `origin` has really moved. It refuses to land or park with uncommitted changes. It fast-forwards a clone's own folder only when git can do that without touching uncommitted edits, and otherwise leaves it | Enforced, tested |
 | 2 | Deleting a branch's remote copy uses `--force-with-lease` on the commit checked, in `finish` and `prune`, so a push made since the check survives. `finish` refuses when the remote copy has commits the worktree lacks. `prune` deletes only a branch already on the default branch, or one that makes the same change as a named squash commit | Enforced, tested |
-| 3 | `check` scans the staged lines before each commit, and a landing or a park scans what it would add before pushing, which covers commits made elsewhere. Both use gitleaks when it's installed and the plugin's own patterns otherwise, and print `file:line: [kind]` with no part of the line | Enforced; the patterns, the output and the landing scan are tested |
+| 3 | `check` scans the staged lines before each commit, and a landing or a park scans what it would add before pushing, which covers commits made elsewhere. gitleaks reads them when it's installed. The plugin's own patterns read the files git calls binary, which gitleaks passes over, and everything when gitleaks isn't there, stopped part way or read nothing. Both print `file:line: [kind]` with no part of the line, and git's display settings are set back to its defaults for the scan | Enforced; the patterns, the output, the display settings, binary files and the landing scan are tested |
 | 8 | Before removing a worktree, `finish` and `park` list ignored files that aren't caches or build output, and stop before landing anything. `--discard-ignored` goes ahead | Enforced, tested |
 | 9 | `land`, `finish` and `park` act only on session branches: the branch pattern from any machine, the `session branches` setting, and Claude Code's `worktree-*`. `--any-branch` lands another branch and keeps it. An `origin/HEAD` that names a branch `origin` no longer has stops every command, and a first push to a new remote happens only when it has no branches at all | Enforced, tested |
 | 9 | A repo's before-landing check that changes files in the worktree refuses the landing, so the tree checked is the tree that lands | Enforced, tested |
@@ -56,7 +56,14 @@
 - **What each scanner reads before a push.** The built-in patterns read the branch's overall
   change, so a value one commit adds and a later one takes out isn't seen, though both commits
   are pushed. gitleaks reads each commit, but not what a merge commit itself changes, such as a
-  conflict settled by hand.
+  conflict settled by hand. Files git calls binary are read by the patterns alone, so the first
+  limit goes for them with gitleaks too.
+- **Values inside packed files.** A zip, or a document that packs its text, is read as it's
+  stored, so a value inside isn't seen unless git has a working converter for that kind of file.
+  In a program or a library, only the key formats count, not names such as `password`.
+- **What gitleaks skips.** By its own rules it passes over some names, such as lock files,
+  `node_modules` and `.pdf`, and a repo's `.gitleaks.toml`, `.gitleaksignore` and `gitleaks:allow`
+  comments can name more. The patterns don't look at those unless git calls them binary.
 - **The repo's own checks.** A close runs what the repo says to run. Weak checks land weak work.
 - **`before landing` commands.** They run with the user's own rights. Whoever can edit the
   settings file can run a command at the next landing, so the skill never edits that file during
@@ -71,6 +78,55 @@ Please use a private security advisory on this repository (Security, then "Repor
 vulnerability"), not a public issue.
 
 ## Decision log
+
+### 0.3.2: the secret scan reads every file, whatever git's settings
+
+- **Problem.** gitleaks reads what `git diff` and `git log -p` print, and exits as clean when it
+  can make nothing of it. With git set to colour everything (`color.ui = always`), it read nothing
+  and the helper reported nothing secret-shaped, at a commit and before a push. A file converter
+  (`textconv`) that failed or printed an error did the same, and Git for Windows sets one up for
+  Word files, so a `.docx` in the commit was enough. Other settings hid a repo's first commit,
+  named the wrong file or line, or lost the commit a finding was in. And neither scanner read a
+  file git calls binary, UTF-16 text among them, unless a converter showed it.
+- **Options.** (a) Say in the README which settings to avoid. (b) Set them back for the scan.
+  (c) Notice when gitleaks read nothing, and don't take that as clean. (d) Read what gitleaks
+  can't with the built-in patterns.
+- **Decision.** (b), (c) and (d). For the scan alone, colour, path prefixes, dates, commit format
+  and the first commit go back to git's defaults, and replace refs are ignored. gitleaks gets files
+  as they're committed. The patterns read each file git calls binary in any commit to be pushed: as
+  it's stored, and as the user's converter shows it. When a converter fails on one, a line names it.
+  When gitleaks logs an error or says it read nothing, the patterns read everything, a line says
+  so, and what gitleaks did find still counts.
+- **Cost.** Under a second more at most scans, and some seconds for tens of megabytes of binary
+  files. Programs that handle keys, such as SSH's, hold text shaped like one and are stopped. A
+  converter that decrypts a binary file still has what it shows counted, as before, though the push
+  sends the encrypted form.
+- **Limits.** Setting git's settings back for gitleaks needs git 2.31 or later. On an older git,
+  only the check that it read something is left, and that needs a gitleaks that says how much.
+- **Verification.** Tests put a made-up value in two files, under colour, prefix, converter and
+  external-diff settings, and check that both files are named by the right path, with the patterns
+  and with gitleaks where it's installed. Others hide it in a file marked `-diff`, a UTF-16 file,
+  one over git's size limit, a program, one only a converter can read, one after a file the
+  converter fails on, one with a replace ref, and one saved as UTF-16 in one commit and plain text
+  in the next. Others check a park and a first push under several settings at once, and use a
+  stand-in for a gitleaks that reads nothing, logs an error, or fails. An independent review went
+  over it twice before release, and found most of these cases. The quicker patterns gave the same
+  places as 0.3.1's on 40,000 made-up lines.
+
+### 0.3.2: a value the session made up isn't searched for
+
+- **Problem.** When the scan stopped on a value the session had made up, the skill gave it a
+  `grep` for that value, to confirm the line named was its own. That puts a secret-shaped value in
+  a command, and a session wrong about where the value came from would put a real secret in the
+  conversation. An outside audit of the skill found it.
+- **Options.** (a) Keep it, since the value is meant to be made up. (b) Search for something else
+  on the line, which can print the line. (c) Drop the search, and go by what the session knows it
+  wrote.
+- **Decision.** (c). It carries on only if it added every line named and made up what's on it.
+  A key a command generated counts as real, and so does a line in a file somebody else has also
+  changed since the last commit. `--no-scan` has the same test.
+- **Cost.** The user is asked about a few more false alarms.
+- **Limits.** It's an instruction, like the rule it narrows.
 
 ### 0.3.1: each gitleaks finding is named at its own place
 
