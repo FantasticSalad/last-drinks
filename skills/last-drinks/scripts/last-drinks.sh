@@ -468,12 +468,24 @@ binary_files() {  # <worktree> <staged, all, or refs>
   printf 'done\0'
 }
 binary_in() {  # <worktree> <diff|log> <its arguments...>
-  local wt="$1" cmd="$2" rec tab=$'\t'; shift 2
-  git -C "$wt" -c log.showRoot=true -c log.showSignature=false "$cmd" --numstat -z --no-renames \
+  local wt="$1" cmd="$2" rec tab=$'\t' nl=$'\n' names=0 binary=""; shift 2
+  # Renames and copies are followed, as gitleaks' git may follow them: a binary file renamed to one
+  # git reads as text shows as neither. One is a record with no path, then the old path and the new.
+  git -C "$wt" -c log.showRoot=true -c log.showSignature=false -c diff.renames=copies "$cmd" --numstat -z \
     --no-color --no-ext-diff --no-textconv "$@" -- |
     while IFS= read -r -d '' rec; do
-      while [ "${rec#$'\n'}" != "$rec" ]; do rec=${rec#$'\n'}; done
-      case "$rec" in "-$tab-$tab"*) printf 'f%s\0' "${rec#"-$tab-$tab"}" ;; esac
+      if [ "$names" -gt 0 ]; then
+        names=$((names - 1))
+        [ -z "$binary" ] || printf 'f%s\0' "$rec"
+        continue
+      fi
+      while [ "${rec#"$nl"}" != "$rec" ]; do rec=${rec#"$nl"}; done
+      [ -n "$rec" ] || continue
+      binary=""; case "$rec" in "-$tab-$tab"*) binary=1 ;; esac
+      rec=${rec#*"$tab"}; rec=${rec#*"$tab"}
+      if [ -z "$rec" ]; then names=2
+      elif [ -n "$binary" ]; then printf 'f%s\0' "$rec"
+      fi
     done
   [ "${PIPESTATUS[0]}" = 0 ]
 }
@@ -501,17 +513,21 @@ scan_diff() {  # <all-files|binary> <worktree> <git diff arguments...>
   [ "$st" = "0 0" ]
 }
 scan_binary() {  # <all-files|binary> <worktree> <git diff arguments...> -- <files...>
-  local which="$1" wt="$2" path; local -a args; shift 2
+  local which="$1" wt="$2" path empty; local -a args new; shift 2
   if [ "$which" = binary ]; then places "$wt" --text --no-textconv "$@" || return 2; fi
   [ -n "$(converters "$wt")" ] || return 0
-  places "$wt" --textconv "$@" 2>/dev/null && return 0
-  # git stops at the first file its converter fails on, so the rest are taken one by one.
+  places "$wt" --textconv --diff-filter=d "$@" 2>/dev/null && return 0
+  # git stops at the first file its converter fails on, so they're taken one by one. The converter
+  # can fail on the copy a file replaces, so one that fails is tried once more as it is now, whole.
+  empty=$(git -C "$wt" hash-object -t tree /dev/null) || return 2
+  new=("$empty" HEAD); [ "$1" != --cached ] || new=(--cached "$empty")
   args=()
   while [ "$1" != -- ]; do args+=("$1"); shift; done
   shift
   for path; do
-    places "$wt" --textconv "${args[@]}" -- "$path" 2>/dev/null ||
-      say "git's converter failed on $path, so it was read only as it's stored." >&2
+    places "$wt" --textconv --diff-filter=d "${args[@]}" -- "$path" 2>/dev/null ||
+      places "$wt" --textconv "${new[@]}" -- "$path" 2>/dev/null ||
+      say "git's converter failed on $(printf '%s' "$path" | LC_ALL=C tr '[:cntrl:]' '?'), so it was read only as it's stored." >&2
   done
   return 0
 }
@@ -521,10 +537,10 @@ places() {  # <worktree> <git diff arguments...>: the built-in patterns over the
   while IFS= read -r key; do
     [ -z "$key" ] || plain+=(-c "${key%.textconv}.cachetextconv=false")
   done < <(converters "$wt")
-  # leak-scan.awk takes \001 for a NUL, which not every awk can read. Any step that fails is a scan
-  # that couldn't run.
+  # leak-scan.awk takes \001 for a NUL, which not every awk can read, so a real \001 moves up one.
+  # Any step that fails is a scan that couldn't run.
   git -C "$wt" --literal-pathspecs "${plain[@]}" diff -U0 --no-color --no-ext-diff "$@" |
-    LC_ALL=C tr '\000' '\001' | LC_ALL=C awk -f "$SCRIPTS/leak-scan.awk"
+    LC_ALL=C tr '\000\001' '\001\002' | LC_ALL=C awk -f "$SCRIPTS/leak-scan.awk"
   st="${PIPESTATUS[*]}"
   [ "$st" = "0 0 0" ]
 }

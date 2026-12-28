@@ -739,6 +739,13 @@ for mode in $modes; do
   out=$(run park "$WS" 2>&1); rc=$?
   check "gitleaks $mode: a value added in the commit that saves it as plain text stops the next" \
     is "$rc$(has "s.ps1:1: \[" && echo named)" 1named
+  # A file git calls binary, renamed in the next commit to one it reads as text.
+  out=$(run start scans "moved-$mode" 2>&1); WS="$WTS/b-$DAY-moved-$mode/scans"
+  printf '*.dat -diff\n' > "$WS/.gitattributes"; printf 'one\n%s\nthree\n' "$OWN" > "$WS/s.dat"
+  git -C "$WS" add .gitattributes s.dat; git -C "$WS" commit -q -m "WIP: as .dat"
+  git -C "$WS" mv s.dat s.txt; git -C "$WS" commit -q -m "WIP: renamed"
+  out=$(run park "$WS" 2>&1); rc=$?
+  check "gitleaks $mode: a binary file renamed to a text one is still read" is "$rc$(has "s.txt:2: \[" && echo named)" 1named
   # A replace ref shows git something else than the push sends.
   out=$(run start scans "swap-$mode" 2>&1); WS="$WTS/b-$DAY-swap-$mode/scans"
   commit_in "$WS" swap.txt "$OWN" "WIP: swap"

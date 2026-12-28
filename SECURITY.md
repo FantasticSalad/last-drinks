@@ -60,7 +60,8 @@
   limit goes for them with gitleaks too.
 - **Values inside packed files.** A zip, or a document that packs its text, is read as it's
   stored, so a value inside isn't seen unless git has a working converter for that kind of file.
-  In a program or a library, only the key formats count, not names such as `password`.
+  On a line of a program or a library that isn't plain text, only the key formats count, not names
+  such as `password`.
 - **What gitleaks skips.** By its own rules it passes over some names, such as lock files,
   `node_modules` and `.pdf`, and a repo's `.gitleaks.toml`, `.gitleaksignore` and `gitleaks:allow`
   comments can name more. The patterns don't look at those unless git calls them binary.
@@ -79,6 +80,22 @@ vulnerability"), not a public issue.
 
 ## Decision log
 
+### 0.3.3: what a third review of the scan found
+
+- **Problem.** The review of 0.3.2 finished after its release. With gitleaks, a file git calls
+  binary wasn't read if a later commit, or the same one, renamed it to a name git reads as text.
+  Without gitleaks, two things 0.3.1 stopped went through: a value only a converter shows, when the
+  converter failed on the copy the file replaced, and a password on a line that also held a `\001`
+  character. Tens of megabytes of programs took a minute or more. And the line that names a file a
+  converter failed on printed the name as it was, line breaks included.
+- **Decision.** The list of binary files follows renames, as gitleaks' git does, and names both
+  sides. A file a converter fails on is tried once more as it is now, without the copy it replaces.
+  A real `\001` is kept apart from the one that stands for a NUL. The patterns look inside a program's
+  UTF-16 strings only where there are some. Control characters in a file's name print as `?`, and
+  the skill has a session name such a file in its report.
+- **Verification.** Each has a test that fails on 0.3.2, apart from the speed: 77 MB of programs went
+  from 58 seconds to 4, with the same places but for one false alarm fewer.
+
 ### 0.3.2: the secret scan reads every file, whatever git's settings
 
 - **Problem.** gitleaks reads what `git diff` and `git log -p` print, and exits as clean when it
@@ -95,12 +112,13 @@ vulnerability"), not a public issue.
   and the first commit go back to git's defaults, and replace refs are ignored. gitleaks gets files
   as they're committed. The patterns read each file git calls binary in any commit to be pushed: as
   it's stored, and as the user's converter shows it. When a converter fails on one, a line names it.
+  A text file is read only as it's stored, since that's what the push sends.
   When gitleaks logs an error or says it read nothing, the patterns read everything, a line says
   so, and what gitleaks did find still counts.
 - **Cost.** Under a second more at most scans, and some seconds for tens of megabytes of binary
-  files. Programs that handle keys, such as SSH's, hold text shaped like one and are stopped. A
-  converter that decrypts a binary file still has what it shows counted, as before, though the push
-  sends the encrypted form.
+  files (0.3.2 took longer over programs). Programs that handle keys, such as SSH's, hold text
+  shaped like one and are stopped. A converter that decrypts a binary file still has what it shows
+  counted, as before, though the push sends the encrypted form.
 - **Limits.** Setting git's settings back for gitleaks needs git 2.31 or later. On an older git,
   only the check that it read something is left, and that needs a gitleaks that says how much.
 - **Verification.** Tests put a made-up value in two files, under colour, prefix, converter and

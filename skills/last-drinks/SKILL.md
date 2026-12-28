@@ -135,6 +135,8 @@ How many steps are left is not a reason to park. For each repo this session chan
        worktree, tell them to keep it on exit.
        `git log --oneline -- "<file>"` shows whether the file was ever committed (not `-p`, `-S`
        or `git blame`, which print its lines). If it was, say the value may need replacing.
+   - **A line says git's converter failed on a file:** what's packed inside that file, such as the
+     text of a PDF, wasn't read. Carry on, and name the file in the report.
    - **A conflict:** `finish` stops and lists the files. Resolve them in the worktree (where both
      sides added rows or list items, keep both), then `git -C "<worktree>" add <files>`,
      `git -C "<worktree>" commit --no-edit`, and run `finish` again. A conflict that needs a call

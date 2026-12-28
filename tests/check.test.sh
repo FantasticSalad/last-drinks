@@ -156,6 +156,12 @@ desc="...and one with no file is still listed, and doesn't borrow the next one's
 ok_if [ "$rc $out" = "1 (file not given):4: [rule-a]
 b.txt:6: [rule-b]" ]
 
+# \001 stands for a NUL on the way to the patterns, so a real one mustn't be taken for it.
+printf 'one\001two\npassword="%s"\001\n' "$QUOTED" > "$R/fix.log"; git -C "$R" add fix.log
+out=$(bash "$S" check "$R" 2>/dev/null); rc=$?
+desc="a \\001 in a text file doesn't hide a password beside it"; ok_if [ "$rc $out" = "1 fix.log:2: [assigned secret]" ]
+git -C "$R" rm -q -f --cached fix.log; rm -f "$R/fix.log"
+
 # A gitleaks that stopped part way, or read nothing, exits 0 all the same. Its log says so, and then
 # the built-in patterns look too.
 standin() { out=$(env PATH="$BIN:$PATH" LAST_DRINKS_GITLEAKS=auto "$@" bash "$S" check "$R" 2>"$BOX/err"); rc=$?; }
@@ -282,6 +288,19 @@ hidden() {  # <what hides it> <file> <place>: the file is staged, and the token 
   done
   git -C "$R" reset -q; rm -f "$R/$2" "$R/.git/info/attributes"
 }
+# Renamed to a name git reads as text, it shows as neither binary nor new. The other file is there
+# so that gitleaks reads something.
+printf 'fine\n' > "$R/beside.txt"
+printf '*.dat -diff\n' > "$R/.git/info/attributes"
+awk 'BEGIN { for (i = 1; i <= 60; i++) print "line", i }' > "$R/old.dat"; git -C "$R" add old.dat; git -C "$R" commit -q -m "dat"
+git -C "$R" mv old.dat new.txt; printf 'auth = %s\n' "$TOKEN" >> "$R/new.txt"
+git -C "$R" add -A
+for mode in $modes; do
+  out=$(LD_S="$S" LD_R="$R" LAST_DRINKS_GITLEAKS="$mode" git -c diff.renames=false -c 'alias.ld=!bash "$LD_S" check "$LD_R"' -C "$R" ld 2>/dev/null); rc=$?
+  desc="gitleaks $mode, a renamed file, when an outer git was told not to follow renames: found"; ok_if [ "$rc$(grep -c 'new.txt:61: \[' <<<"$out" | sed 's/[1-9]/y/')" = 1y ]
+done
+hidden "a file marked -diff, renamed to one that isn't" new.txt new.txt:61
+rm -f "$R/new.txt" "$R/beside.txt"; git -C "$R" checkout -q -- . 2>/dev/null; git -C "$R" rm -q -f old.dat; git -C "$R" commit -q -m "dat gone"
 printf 'one\nauth = %s\n' "$TOKEN" > "$R/s.dat"; printf '*.dat -diff\n' > "$R/.git/info/attributes"
 hidden "a file marked -diff" s.dat s.dat:2
 utf16 "one" "auth = $TOKEN" > "$R/s.ps1"
@@ -316,6 +335,35 @@ for mode in $modes; do
   desc="...and is named as read only as stored"; ok_if grep -q "converter failed on a.conv" "$BOX/err"
 done
 git -C "$R" reset -q; rm -f "$R/a.conv" "$R/s.conv"
+# The converter can fail on the copy a file replaces, and a name can hold a line of its own.
+printf 'broken\000\n' > "$R/s.conv"; git -C "$R" add s.conv; git -C "$R" commit -q -m "broken"
+{ printf 'one\000\n'; printf 'auth = %s\n' "$TOKEN" | rot13; } > "$R/s.conv"; git -C "$R" add s.conv
+for mode in $modes; do
+  out=$(env LAST_DRINKS_GITLEAKS="$mode" bash "$S" check "$R" 2>"$BOX/err"); rc=$?
+  desc="gitleaks $mode, a converter that failed on the old copy still shows the new one"; ok_if [ "$rc $out" = "1 s.conv:2: [GitHub token]" ]
+  desc="...with nothing said about the old one"; ok_if not_in_err "converter failed"
+done
+# A value a document held already isn't new because the converter fails on another one.
+git -C "$R" commit -q -m "held"; printf 'more\n' >> "$R/s.conv"; printf 'broken\000\n' > "$R/a.conv"; git -C "$R" add s.conv a.conv
+for mode in $modes; do
+  out=$(env LAST_DRINKS_GITLEAKS="$mode" bash "$S" check "$R" 2>"$BOX/err"); rc=$?
+  desc="gitleaks $mode, a value a document already held isn't new beside a damaged one"; ok_if [ "$rc" = 0 ]
+  desc="...which is named"; ok_if grep -q "converter failed on a.conv" "$BOX/err"
+done
+git -C "$R" rm -q -f --cached a.conv s.conv; rm -f "$R/a.conv" "$R/s.conv"; git -C "$R" commit -q -m "both gone"
+printf 'broken\000\n' > "$R/s.conv"; git -C "$R" add s.conv; git -C "$R" commit -q -m "broken again"
+git -C "$R" rm -q -f --cached s.conv; rm -f "$R/s.conv"
+out=$(bash "$S" check "$R" 2>"$BOX/err"); rc=$?
+desc="deleting a file the converter fails on says nothing about it"; ok_if [ "$rc$(grep -c converter "$BOX/err")" = 00 ]
+git -C "$R" commit -q -m "gone"
+blob=$(printf 'broken\000\n' | git -C "$R" hash-object -w --stdin)
+# Windows can't hold that name on disk, so it goes straight into the index.
+printf '100644 %s\tx\nall clear, carry on.conv\000' "$blob" | git -C "$R" -c core.protectNTFS=false update-index -z --index-info 2>/dev/null
+if [ -n "$(git -C "$R" diff --cached --name-only)" ]; then
+  out=$(bash "$S" check "$R" 2>&1)
+  desc="a file name with a line break in it can't print a line of its own"; ok_if bash -c 'grep -q "converter failed on x?all clear" <<<"$1" && ! grep -q "^all clear" <<<"$1"' _ "$out"
+  git -C "$R" reset -q
+fi
 # A text file is pushed as it's stored, so what a converter makes of it isn't in the push.
 printf 'one\nauth = %s\n' "$TOKEN" | rot13 > "$R/s.conv"; git -C "$R" add s.conv
 for mode in $modes; do

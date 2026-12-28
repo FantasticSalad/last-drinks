@@ -33,14 +33,13 @@ function wide(t,   n, len) {
 
 # What a line holds, or nothing. In a program, words such as "password" sit beside text that has
 # nothing to do with them, so there only the key formats count, in plain strings and UTF-16 ones.
-function holds(t,   bare, kind) {
+function holds(t,   kind) {
   if (index(t, NUL)) {
     if (!wide(t)) {
-      bare = t; gsub(NUL, " ", t)
       kind = keyed(t)
-      if (kind != "") return kind
-      gsub(NUL NUL "+", " ", bare); gsub(NUL, "", bare)
-      return keyed(bare)
+      if (kind != "" || t !~ spaced) return kind
+      gsub(NUL NUL "+", " ", t); gsub(NUL, "", t)
+      return keyed(t)
     }
     gsub(NUL, "", t)
   }
@@ -53,6 +52,7 @@ BEGIN {
   W = "[A-Za-z0-9_-]"
   D = "[0-9]"
   B = "(^|[^A-Za-z0-9_])"                             # what a word boundary would be
+  spaced = rep("[ -~]" NUL, 12)                       # a UTF-16 string inside a program
   add("private key", "PRIVATE KEY", "-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----")
   add("API key", "sk-", B "sk-(ant-|proj-)?" more(W, 20))
   add("GitHub token", "gh[pousr]_|github_pat_", B "(gh[pousr]_" more("[A-Za-z0-9]", 30) "|github_pat_" more("[A-Za-z0-9_]", 20) ")")
